@@ -280,12 +280,22 @@ fn validate_column(
 fn type_check(table: &Table, col: &Column, value: &Value) -> Result<(), ValidationError> {
     let ok = match col.storage_type {
         ColumnType::Bool => value.is_boolean(),
-        ColumnType::Int8 | ColumnType::Int16 | ColumnType::Int32 | ColumnType::Int64 => {
-            value.as_i64().is_some()
-        }
-        ColumnType::Float32 | ColumnType::Float64 => value.is_number(),
+        ColumnType::Int8 => value.as_i64().is_some_and(|v| i8::try_from(v).is_ok()),
+        ColumnType::Int16 => value.as_i64().is_some_and(|v| i16::try_from(v).is_ok()),
+        ColumnType::Int32 => value.as_i64().is_some_and(|v| i32::try_from(v).is_ok()),
+        ColumnType::Int64 => value.as_i64().is_some(),
+        ColumnType::Float32 => value
+            .as_f64()
+            .is_some_and(|f| f.is_finite() && (f as f32).is_finite()),
+        ColumnType::Float64 => value.as_f64().is_some_and(f64::is_finite),
         ColumnType::Text => value.is_string(),
-        ColumnType::Bytes => value.is_string() || value.is_array(),
+        ColumnType::Bytes => {
+            value.is_string()
+                || value.as_array().is_some_and(|a| {
+                    a.iter()
+                        .all(|v| v.as_i64().is_some_and(|n| u8::try_from(n).is_ok()))
+                })
+        }
         ColumnType::Json => {
             // Any serde_json::Value is JSON-compatible, but circular references
             // are impossible here and serialization always succeeds for owned
@@ -302,13 +312,17 @@ fn type_check(table: &Table, col: &Column, value: &Value) -> Result<(), Validati
         | ColumnType::Uuid
         | ColumnType::JsonNative
         | ColumnType::Array => value.is_string() || value.is_number() || value.is_array(),
-        ColumnType::Embedding => value
-            .as_array()
-            .is_some_and(|a| a.iter().all(|v| v.is_number())),
+        ColumnType::Embedding => value.as_array().is_some_and(|a| {
+            a.iter()
+                .all(|v| v.as_f64().is_some_and(|f| (f as f32).is_finite()))
+        }),
         ColumnType::Sparse => value.as_array().is_some_and(|a| {
             a.iter().all(|pair| {
-                pair.as_array()
-                    .is_some_and(|p| p.len() == 2 && p[0].is_u64() && p[1].is_number())
+                pair.as_array().is_some_and(|p| {
+                    p.len() == 2
+                        && p[0].as_u64().is_some_and(|t| u32::try_from(t).is_ok())
+                        && p[1].as_f64().is_some_and(|w| (w as f32).is_finite())
+                })
             })
         }),
     };

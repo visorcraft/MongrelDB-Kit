@@ -730,6 +730,68 @@ either response automatically.
 Unknown commit state stays `None` in status dictionaries and on
 `QueryOutcomeUnknownError`. It is never converted to `False` or zero.
 
+## High-throughput batch ingestion and sparse text encoding
+
+For bulk ingestion workloads (such as indexing document chunks, telemetry, or
+embeddings), `Database.bulk_load_columns` and `Database.bulk_load` convert
+Python values directly into engine-native typed cells inside Rust without JSON
+round-trips, release the GIL during ingest, and optionally compute sparse
+vectors from text columns using the engine's native FNV-1a encoder:
+
+```python
+from mongreldb_kit import (
+    Database,
+    index,
+    int,
+    sparse_col,
+    sparse_terms_from_text,
+    table,
+    text,
+)
+
+schema = {
+    "tables": [
+        table(
+            name="chunks",
+            id=1,
+            columns=[
+                int("id", 1, primary_key=True),
+                text("body", 2),
+                sparse_col("sparse", 3),
+            ],
+            primary_key="id",
+            indexes=[index("idx_sparse", "sparse", kind="sparse")],
+        )
+    ]
+}
+
+db = Database.create("./chunks.kitdb", schema)
+db.set_history_retention_epochs(0)
+
+count = db.bulk_load_columns(
+    "chunks",
+    {
+        "id": [1, 2, 3],
+        "body": ["alpha protocol", "beta telemetry", "gamma kernel"],
+    },
+    sparse_from={"sparse": "body"},
+    checkpoint=True,
+)
+assert count == 3
+
+q = sparse_terms_from_text("telemetry")
+with db.begin() as tx:
+    hits = tx.sparse_match("chunks", "sparse", q, 5)
+```
+
+Row-oriented dicts are also supported via `db.bulk_load("chunks", rows, ...)`.
+Standalone encoders `encode_sparse_text`, `encode_sparse_texts`, and
+`sparse_terms_from_text` expose the same FNV-1a tokenizer directly to Python.
+When `checkpoint=True`, `Ddl` permission is verified before committing rows; an
+I/O error during the post-commit checkpoint surfaces after the batch has already
+committed, so retrying the same batch with explicit primary keys may encounter
+`DuplicateError`.
+
 ## Running this example
 
 Save the file as `kit_demo.py` and run:

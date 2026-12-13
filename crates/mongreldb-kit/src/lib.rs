@@ -3,6 +3,7 @@
 //! This crate wraps MongrelDB core with the kit schema model, transaction
 //! semantics, query execution, and migration runner.
 pub mod arrow_util;
+pub mod bulk;
 pub mod db;
 pub mod error;
 pub(crate) mod internal;
@@ -16,6 +17,7 @@ pub mod search;
 pub mod tsv;
 pub mod txn;
 
+pub use bulk::BulkColumn;
 pub use db::{
     ApproxAggKind, ApproxAggregate, Database, ExplainPlan, IncrementalAggKind,
     IncrementalAggregate, OpenOptions, SimilarRow, SqlOptions, SqlOutputLimits, SqlQueryHandle,
@@ -29,9 +31,9 @@ pub use mongreldb_core::auth::{Permission, RoleEntry, UserEntry};
 pub use mongreldb_core::auth_state::{AuthState, RequiredPermission, TableAuthChecker};
 pub use mongreldb_core::cache::CacheStats;
 pub use mongreldb_core::{
-    CancellationReason, EmbeddingError, EmbeddingModelMeta, EmbeddingNormalization,
-    EmbeddingProvider, EmbeddingProviderRegistry, EmbeddingSource as CoreEmbeddingSource,
-    FixedVectorProvider, IndexBuildPolicy, TriggerConfig,
+    encode_sparse_text_v1, sparse_terms_from_text_v1, CancellationReason, EmbeddingError,
+    EmbeddingModelMeta, EmbeddingNormalization, EmbeddingProvider, EmbeddingProviderRegistry,
+    EmbeddingSource as CoreEmbeddingSource, FixedVectorProvider, IndexBuildPolicy, TriggerConfig,
 };
 pub use mongreldb_query::{
     CancelOutcome, QueryId, QueryTerminalErrorCategory, QueryTerminalState, SerializationOutcome,

@@ -6,7 +6,7 @@ This guide shows how to define a schema, run migrations, and perform CRUD with t
 
 ```toml
 [dependencies]
-mongreldb-kit = "0.67.2"
+mongreldb-kit = "0.68.0"
 serde_json = "1"
 ```
 
@@ -722,6 +722,44 @@ db.refresh_principal()?;
 
 The full model and recovery flow are documented in the engine
 [credential enforcement guide](https://github.com/visorcraft/MongrelDB/blob/master/docs/15-credential-enforcement.md).
+
+## High-throughput columnar bulk loading
+
+`Database::bulk_load_columns` accepts typed [`BulkColumn`] vectors (including
+`BulkColumn::SparseFromText` to derive sparse vectors via
+`encode_sparse_text_v1` in Rust) and commits the entire batch in one durable
+transaction without per-row JSON overhead:
+
+```rust
+use mongreldb_kit::{sparse_terms_from_text_v1, BulkColumn, Database};
+use std::collections::HashMap;
+
+let mut cols = HashMap::new();
+cols.insert("id".into(), BulkColumn::Int64(vec![Some(1), Some(2)]));
+cols.insert(
+    "body".into(),
+    BulkColumn::Text(vec![Some("alpha".into()), Some("beta telemetry".into())]),
+);
+cols.insert(
+    "sparse".into(),
+    BulkColumn::SparseFromText {
+        source_column: "body".into(),
+        vocab_mod: 0,
+    },
+);
+
+let inserted = db.bulk_load_columns("chunks", cols)?;
+db.checkpoint()?;
+
+let q = sparse_terms_from_text_v1(b"telemetry", 0);
+let tx = db.begin()?;
+let hits = tx.sparse_match("chunks", "sparse", q, 5)?;
+```
+
+`Database::bulk_load` provides a row-oriented equivalent accepting
+`Vec<serde_json::Map<String, serde_json::Value>>`. Tables with Kit-level
+unique constraints, foreign keys, composite primary keys, or sequence defaults
+fall back automatically to a single transactional `insert_many`.
 
 ## Running this example
 

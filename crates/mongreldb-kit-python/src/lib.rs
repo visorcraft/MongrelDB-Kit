@@ -4,10 +4,10 @@
 //! transactions with CRUD, migrations, and stable error categories.
 
 use mongreldb_kit::{
-    ApproxAggKind, CancelOutcome, CancellationReason, Database, IncrementalAggKind, KitError,
-    QueryErrorMetadata, QueryExecutionOutcome, QueryId, QueryTerminalErrorCategory,
-    QueryTerminalState, SerializationOutcome, SqlOptions, SqlOutputLimits, SqlQueryHandle,
-    SqlQueryPhase, Transaction,
+    encode_sparse_text_v1, sparse_terms_from_text_v1, ApproxAggKind, BulkColumn, CancelOutcome,
+    CancellationReason, Database, IncrementalAggKind, KitError, QueryErrorMetadata,
+    QueryExecutionOutcome, QueryId, QueryTerminalErrorCategory, QueryTerminalState,
+    SerializationOutcome, SqlOptions, SqlOutputLimits, SqlQueryHandle, SqlQueryPhase, Transaction,
 };
 use mongreldb_kit_core::keys::{
     encode_pk as core_encode_pk, encode_row_guard_key as core_encode_row_guard_key,
@@ -17,13 +17,14 @@ use mongreldb_kit_core::query::{
     Aggregate, AggregateQuery, Cte, Direction, Expr, JoinQuery, Literal, OnConflict, OrderBy,
     Query, Select,
 };
-use mongreldb_kit_core::schema::Schema as KitSchema;
+use mongreldb_kit_core::schema::{ColumnType, Schema as KitSchema, Table as KitTable};
 use pyo3::create_exception;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyTuple};
+use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyList, PyString, PyTuple};
 use pyo3::IntoPyObjectExt;
 use serde_json::{Map, Number, Value};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1702,6 +1703,127 @@ impl PyDatabase {
         dict.into_py_any(py)
     }
 
+    /// Insert a columnar batch directly into `table` in a single durable
+    /// transaction without JSON round-trips. Releases the GIL during Rust
+    /// sparse encoding, validation, bulk load, and optional checkpointing.
+    #[pyo3(signature = (table, columns, sparse_from=None, sparse_vocab_mod=0, checkpoint=false))]
+    fn bulk_load_columns(
+        &self,
+        py: Python<'_>,
+        table: &str,
+        columns: &Bound<'_, PyDict>,
+        sparse_from: Option<HashMap<String, String>>,
+        sparse_vocab_mod: u32,
+        checkpoint: bool,
+    ) -> PyResult<usize> {
+        let db = self
+            .db
+            .clone()
+            .ok_or_else(|| PyRuntimeError::new_err("database already closed"))?;
+        if table.starts_with("__kit_") {
+            return Err(ValidationError::new_err(format!(
+                "cannot bulk load into reserved internal table '{table}'"
+            )));
+        }
+        let kit_table = db
+            .table(table)
+            .ok_or_else(|| ValidationError::new_err(format!("unknown table '{table}'")))?
+            .clone();
+
+        let mut rust_cols: HashMap<String, BulkColumn> =
+            HashMap::with_capacity(columns.len() + sparse_from.as_ref().map_or(0, HashMap::len));
+
+        for (k, v) in columns.iter() {
+            let col_name: String = k.extract()?;
+            let col_def = kit_table.column(&col_name).ok_or_else(|| {
+                ValidationError::new_err(format!("unknown column '{col_name}' on table '{table}'"))
+            })?;
+            let col_data = py_seq_to_bulk_column(&v, col_def.storage_type, table, &col_name)?;
+            rust_cols.insert(col_name, col_data);
+        }
+
+        if let Some(sf) = sparse_from {
+            for (target, source) in sf {
+                if rust_cols.contains_key(&target) {
+                    return Err(ValidationError::new_err(format!(
+                        "column '{target}' provided in both columns and sparse_from"
+                    )));
+                }
+                rust_cols.insert(
+                    target,
+                    BulkColumn::SparseFromText {
+                        source_column: source,
+                        vocab_mod: sparse_vocab_mod,
+                    },
+                );
+            }
+        }
+
+        let table_owned = table.to_string();
+        py.detach(move || {
+            if checkpoint {
+                db.require_checkpoint_permission()?;
+            }
+            let n = db.bulk_load_columns(&table_owned, rust_cols)?;
+            if checkpoint {
+                db.checkpoint()?;
+            }
+            Ok::<usize, KitError>(n)
+        })
+        .map_err(map_err)
+    }
+
+    /// Insert a sequence/iterable of row dicts directly into `table` in a
+    /// single durable transaction without JSON round-trips. Releases the GIL
+    /// during Rust sparse encoding, bulk load, and optional checkpointing.
+    #[pyo3(signature = (table, rows, sparse_from=None, sparse_vocab_mod=0, checkpoint=false))]
+    fn bulk_load(
+        &self,
+        py: Python<'_>,
+        table: &str,
+        rows: &Bound<'_, PyAny>,
+        sparse_from: Option<HashMap<String, String>>,
+        sparse_vocab_mod: u32,
+        checkpoint: bool,
+    ) -> PyResult<usize> {
+        let db = self
+            .db
+            .clone()
+            .ok_or_else(|| PyRuntimeError::new_err("database already closed"))?;
+        if table.starts_with("__kit_") {
+            return Err(ValidationError::new_err(format!(
+                "cannot bulk load into reserved internal table '{table}'"
+            )));
+        }
+        let kit_table = db
+            .table(table)
+            .ok_or_else(|| ValidationError::new_err(format!("unknown table '{table}'")))?
+            .clone();
+
+        let extracted = extract_py_rows_eager(&kit_table, rows, sparse_from, sparse_vocab_mod)?;
+
+        let table_owned = table.to_string();
+        py.detach(move || {
+            if checkpoint {
+                db.require_checkpoint_permission()?;
+            }
+            let inserted = match extracted {
+                ExtractedBulkInput::Empty => db.bulk_load_columns(&table_owned, HashMap::new())?,
+                ExtractedBulkInput::EmptyDicts(count) => {
+                    db.bulk_load(&table_owned, vec![Map::new(); count])?
+                }
+                ExtractedBulkInput::Columns(rust_cols) => {
+                    db.bulk_load_columns(&table_owned, rust_cols)?
+                }
+            };
+            if checkpoint {
+                db.checkpoint()?;
+            }
+            Ok::<usize, KitError>(inserted)
+        })
+        .map_err(map_err)
+    }
+
     fn close(&mut self) {
         self.db = None;
     }
@@ -1799,9 +1921,21 @@ fn row_to_py(py: Python<'_>, row: &mongreldb_kit::Row) -> PyResult<Py<PyAny>> {
     json_map_to_pydict(py, &row.values)
 }
 
-/// Convert a Python object into the kit JSON model. Booleans are matched before
-/// integers because `bool` is a subclass of `int` in Python.
+const MAX_PY_JSON_DEPTH: usize = 64;
+
+/// Convert a Python object into the kit JSON model with bounded recursion depth.
+/// Booleans are matched before integers because `bool` is a subclass of `int` in
+/// Python.
 fn py_to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
+    py_to_value_depth(obj, 0)
+}
+
+fn py_to_value_depth(obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<Value> {
+    if depth > MAX_PY_JSON_DEPTH {
+        return Err(ValidationError::new_err(format!(
+            "value nesting depth exceeds maximum ({MAX_PY_JSON_DEPTH})"
+        )));
+    }
     if obj.is_none() {
         return Ok(Value::Null);
     }
@@ -1812,24 +1946,34 @@ fn py_to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
         return Ok(Value::Number(i.into()));
     }
     if let Ok(f) = obj.extract::<f64>() {
-        return Ok(Number::from_f64(f)
+        return Number::from_f64(f)
             .map(Value::Number)
-            .unwrap_or(Value::Null));
+            .ok_or_else(|| ValidationError::new_err("non-finite float is not a valid JSON value"));
     }
     if let Ok(s) = obj.extract::<String>() {
         return Ok(Value::String(s));
     }
+    if let Ok(b) = obj.cast::<PyBytes>() {
+        return Ok(Value::Array(
+            b.as_bytes().iter().map(|&x| Value::from(x)).collect(),
+        ));
+    }
+    if let Ok(ba) = obj.cast::<PyByteArray>() {
+        return Ok(Value::Array(
+            ba.to_vec().into_iter().map(Value::from).collect(),
+        ));
+    }
     if let Ok(list) = obj.cast::<PyList>() {
         let mut arr = Vec::with_capacity(list.len());
         for item in list.iter() {
-            arr.push(py_to_value(&item)?);
+            arr.push(py_to_value_depth(&item, depth + 1)?);
         }
         return Ok(Value::Array(arr));
     }
     if let Ok(tuple) = obj.cast::<PyTuple>() {
         let mut arr = Vec::with_capacity(tuple.len());
         for item in tuple.iter() {
-            arr.push(py_to_value(&item)?);
+            arr.push(py_to_value_depth(&item, depth + 1)?);
         }
         return Ok(Value::Array(arr));
     }
@@ -1837,7 +1981,7 @@ fn py_to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
         let mut map = Map::with_capacity(dict.len());
         for (k, v) in dict.iter() {
             let key: String = k.extract()?;
-            map.insert(key, py_to_value(&v)?);
+            map.insert(key, py_to_value_depth(&v, depth + 1)?);
         }
         return Ok(Value::Object(map));
     }
@@ -1859,7 +2003,7 @@ fn py_row_to_map(obj: &Bound<'_, PyAny>) -> PyResult<Map<String, Value>> {
     let mut map = Map::with_capacity(dict.len());
     for (k, v) in dict.iter() {
         let key: String = k.extract()?;
-        map.insert(key, py_to_value(&v)?);
+        map.insert(key, py_to_value_depth(&v, 0)?);
     }
     Ok(map)
 }
@@ -2655,6 +2799,432 @@ fn encode_row_guard_key(table: &str, components_json: &str) -> PyResult<String> 
     Ok(core_encode_row_guard_key(table, &core_encode_pk(&comps)))
 }
 
+fn py_text_to_bytes<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Vec<u8>> {
+    if let Ok(s) = obj.cast::<PyString>() {
+        return Ok(s.to_str()?.as_bytes().to_vec());
+    }
+    if let Ok(b) = obj.cast::<PyBytes>() {
+        return Ok(b.as_bytes().to_vec());
+    }
+    if let Ok(ba) = obj.cast::<PyByteArray>() {
+        return Ok(ba.to_vec());
+    }
+    Err(ValidationError::new_err(
+        "expected str, bytes, or bytearray",
+    ))
+}
+
+fn extract_optional_int(item: &Bound<'_, PyAny>, table: &str, col: &str) -> PyResult<Option<i64>> {
+    if item.is_none() {
+        return Ok(None);
+    }
+    if item.is_instance_of::<PyBool>() {
+        return Err(ValidationError::new_err(format!(
+            "{table}.{col}: expected integer, got bool"
+        )));
+    }
+    item.extract::<i64>()
+        .map(Some)
+        .map_err(|_| ValidationError::new_err(format!("{table}.{col}: expected integer")))
+}
+
+fn extract_optional_float(
+    item: &Bound<'_, PyAny>,
+    table: &str,
+    col: &str,
+) -> PyResult<Option<f64>> {
+    if item.is_none() {
+        return Ok(None);
+    }
+    if item.is_instance_of::<PyBool>() {
+        return Err(ValidationError::new_err(format!(
+            "{table}.{col}: expected float, got bool"
+        )));
+    }
+    item.extract::<f64>()
+        .map(Some)
+        .map_err(|_| ValidationError::new_err(format!("{table}.{col}: expected float")))
+}
+
+fn extract_optional_bool(
+    item: &Bound<'_, PyAny>,
+    table: &str,
+    col: &str,
+) -> PyResult<Option<bool>> {
+    if item.is_none() {
+        return Ok(None);
+    }
+    if !item.is_instance_of::<PyBool>() {
+        return Err(ValidationError::new_err(format!(
+            "{table}.{col}: expected bool"
+        )));
+    }
+    item.extract::<bool>().map(Some)
+}
+
+fn extract_optional_text(
+    item: &Bound<'_, PyAny>,
+    table: &str,
+    col: &str,
+) -> PyResult<Option<String>> {
+    if item.is_none() {
+        return Ok(None);
+    }
+    if let Ok(s) = item.cast::<PyString>() {
+        return Ok(Some(s.to_str()?.to_owned()));
+    }
+    Err(ValidationError::new_err(format!(
+        "{table}.{col}: expected str"
+    )))
+}
+
+fn extract_optional_bytes(
+    item: &Bound<'_, PyAny>,
+    table: &str,
+    col: &str,
+) -> PyResult<Option<Vec<u8>>> {
+    if item.is_none() {
+        return Ok(None);
+    }
+    if let Ok(b) = item.cast::<PyBytes>() {
+        return Ok(Some(b.as_bytes().to_vec()));
+    }
+    if let Ok(ba) = item.cast::<PyByteArray>() {
+        return Ok(Some(ba.to_vec()));
+    }
+    if let Ok(vec) = item.extract::<Vec<u8>>() {
+        return Ok(Some(vec));
+    }
+    Err(ValidationError::new_err(format!(
+        "{table}.{col}: expected bytes, bytearray, or list[int]"
+    )))
+}
+
+fn extract_optional_embedding(
+    item: &Bound<'_, PyAny>,
+    table: &str,
+    col: &str,
+) -> PyResult<Option<Vec<f32>>> {
+    if item.is_none() {
+        return Ok(None);
+    }
+    item.extract::<Vec<f32>>().map(Some).map_err(|_| {
+        ValidationError::new_err(format!("{table}.{col}: expected sequence of floats"))
+    })
+}
+
+fn extract_optional_sparse_terms(
+    item: &Bound<'_, PyAny>,
+    table: &str,
+    col: &str,
+) -> PyResult<Option<Vec<(u32, f32)>>> {
+    if item.is_none() {
+        return Ok(None);
+    }
+    item.extract::<Vec<(u32, f32)>>().map(Some).map_err(|_| {
+        ValidationError::new_err(format!(
+            "{table}.{col}: expected sequence of (token_id, weight) pairs or bytes"
+        ))
+    })
+}
+
+fn py_seq_to_bulk_column(
+    seq: &Bound<'_, PyAny>,
+    ty: ColumnType,
+    table: &str,
+    col_name: &str,
+) -> PyResult<BulkColumn> {
+    let mut builder = ColumnBuilder::new_with_nulls(ty, 0);
+    for item in seq
+        .try_iter()
+        .map_err(|_| ValidationError::new_err(format!("column '{col_name}' must be iterable")))?
+    {
+        let val = item?;
+        builder.push_py(&val, table, col_name)?;
+    }
+    Ok(builder.into_bulk_column())
+}
+
+enum ExtractedBulkInput {
+    Empty,
+    EmptyDicts(usize),
+    Columns(HashMap<String, BulkColumn>),
+}
+
+enum ColumnBuilder {
+    Int64(Vec<Option<i64>>),
+    Float64(Vec<Option<f64>>),
+    Bool(Vec<Option<bool>>),
+    Text(Vec<Option<String>>),
+    Bytes(Vec<Option<Vec<u8>>>),
+    Embedding(Vec<Option<Vec<f32>>>),
+    SparseUndecided { nulls: usize },
+    SparseBytes(Vec<Option<Vec<u8>>>),
+    SparseTerms(Vec<Option<Vec<(u32, f32)>>>),
+    Json(Vec<Value>),
+}
+
+impl ColumnBuilder {
+    fn new_with_nulls(ty: ColumnType, leading_nulls: usize) -> Self {
+        match ty {
+            ColumnType::Int8
+            | ColumnType::Int16
+            | ColumnType::Int32
+            | ColumnType::Int64
+            | ColumnType::TimestampNanos => Self::Int64(vec![None; leading_nulls]),
+            ColumnType::Float32 | ColumnType::Float64 => Self::Float64(vec![None; leading_nulls]),
+            ColumnType::Bool => Self::Bool(vec![None; leading_nulls]),
+            ColumnType::Text | ColumnType::Date | ColumnType::DateTime => {
+                Self::Text(vec![None; leading_nulls])
+            }
+            ColumnType::Bytes => Self::Bytes(vec![None; leading_nulls]),
+            ColumnType::Embedding => Self::Embedding(vec![None; leading_nulls]),
+            ColumnType::Sparse => Self::SparseUndecided {
+                nulls: leading_nulls,
+            },
+            _ => Self::Json(vec![Value::Null; leading_nulls]),
+        }
+    }
+
+    fn push_none(&mut self) {
+        match self {
+            Self::Int64(v) => v.push(None),
+            Self::Float64(v) => v.push(None),
+            Self::Bool(v) => v.push(None),
+            Self::Text(v) => v.push(None),
+            Self::Bytes(v) => v.push(None),
+            Self::Embedding(v) => v.push(None),
+            Self::SparseUndecided { nulls } => *nulls += 1,
+            Self::SparseBytes(v) => v.push(None),
+            Self::SparseTerms(v) => v.push(None),
+            Self::Json(v) => v.push(Value::Null),
+        }
+    }
+
+    fn push_py(&mut self, item: &Bound<'_, PyAny>, table: &str, col_name: &str) -> PyResult<()> {
+        match self {
+            Self::Int64(v) => v.push(extract_optional_int(item, table, col_name)?),
+            Self::Float64(v) => v.push(extract_optional_float(item, table, col_name)?),
+            Self::Bool(v) => v.push(extract_optional_bool(item, table, col_name)?),
+            Self::Text(v) => v.push(extract_optional_text(item, table, col_name)?),
+            Self::Bytes(v) => v.push(extract_optional_bytes(item, table, col_name)?),
+            Self::Embedding(v) => v.push(extract_optional_embedding(item, table, col_name)?),
+            Self::SparseUndecided { nulls } => {
+                if item.is_none() {
+                    *nulls += 1;
+                } else if let Ok(b) = item.cast::<PyBytes>() {
+                    let mut out = vec![None; *nulls];
+                    out.push(Some(b.as_bytes().to_vec()));
+                    *self = Self::SparseBytes(out);
+                } else if let Ok(ba) = item.cast::<PyByteArray>() {
+                    let mut out = vec![None; *nulls];
+                    out.push(Some(ba.to_vec()));
+                    *self = Self::SparseBytes(out);
+                } else {
+                    let terms = extract_optional_sparse_terms(item, table, col_name)?;
+                    let mut out = vec![None; *nulls];
+                    out.push(terms);
+                    *self = Self::SparseTerms(out);
+                }
+            }
+            Self::SparseBytes(v) => {
+                if item.is_none() {
+                    v.push(None);
+                } else if let Ok(b) = item.cast::<PyBytes>() {
+                    v.push(Some(b.as_bytes().to_vec()));
+                } else if let Ok(ba) = item.cast::<PyByteArray>() {
+                    v.push(Some(ba.to_vec()));
+                } else {
+                    return Err(ValidationError::new_err(format!(
+                        "{table}.{col_name}: cannot mix raw sparse bytes with term lists"
+                    )));
+                }
+            }
+            Self::SparseTerms(v) => {
+                if item.is_instance_of::<PyBytes>() || item.is_instance_of::<PyByteArray>() {
+                    return Err(ValidationError::new_err(format!(
+                        "{table}.{col_name}: cannot mix raw sparse bytes with term lists"
+                    )));
+                }
+                v.push(extract_optional_sparse_terms(item, table, col_name)?);
+            }
+            Self::Json(v) => v.push(py_to_value(item)?),
+        }
+        Ok(())
+    }
+
+    fn into_bulk_column(self) -> BulkColumn {
+        match self {
+            Self::Int64(v) => BulkColumn::Int64(v),
+            Self::Float64(v) => BulkColumn::Float64(v),
+            Self::Bool(v) => BulkColumn::Bool(v),
+            Self::Text(v) => BulkColumn::Text(v),
+            Self::Bytes(v) => BulkColumn::Bytes(v),
+            Self::Embedding(v) => BulkColumn::Embedding(v),
+            Self::SparseUndecided { nulls } => BulkColumn::SparseTerms(vec![None; nulls]),
+            Self::SparseBytes(v) => BulkColumn::Bytes(v),
+            Self::SparseTerms(v) => BulkColumn::SparseTerms(v),
+            Self::Json(v) => BulkColumn::Json(v),
+        }
+    }
+}
+
+/// Extract an arbitrary Python iterable of dict rows into owned Rust columnar
+/// storage in a single eager pass. Never retains `PyDict` references across
+/// iterator steps, so generators reusing a single mutable dict ingest every
+/// yielded snapshot faithfully.
+fn extract_py_rows_eager(
+    kit_table: &KitTable,
+    rows: &Bound<'_, PyAny>,
+    sparse_from: Option<HashMap<String, String>>,
+    sparse_vocab_mod: u32,
+) -> PyResult<ExtractedBulkInput> {
+    let table = &kit_table.name;
+
+    if let Some(sf) = &sparse_from {
+        for (target, source) in sf {
+            if kit_table.column(target).is_none() {
+                return Err(ValidationError::new_err(format!(
+                    "unknown column '{target}' on table '{table}'"
+                )));
+            }
+            if kit_table.column(source).is_none() {
+                return Err(ValidationError::new_err(format!(
+                    "{table}.{target}: unknown sparse_from source column '{source}'"
+                )));
+            }
+        }
+    }
+
+    let mut builders: HashMap<String, ColumnBuilder> = HashMap::new();
+    let mut row_idx: usize = 0;
+
+    for item in rows.try_iter()? {
+        let obj = item?;
+        let dict = obj
+            .cast::<PyDict>()
+            .map_err(|_| ValidationError::new_err("each row in bulk_load must be a dict"))?;
+
+        // Track which existing builders were populated in this row.
+        let mut seen_this_row: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(dict.len());
+
+        for (k, v) in dict.iter() {
+            let col_name: String = k.extract()?;
+            let col_def = kit_table.column(&col_name).ok_or_else(|| {
+                ValidationError::new_err(format!("unknown column '{col_name}' on table '{table}'"))
+            })?;
+            if sparse_from
+                .as_ref()
+                .is_some_and(|sf| sf.contains_key(&col_name))
+            {
+                return Err(ValidationError::new_err(format!(
+                    "column '{col_name}' provided in both rows and sparse_from"
+                )));
+            }
+            let builder = builders
+                .entry(col_name.clone())
+                .or_insert_with(|| ColumnBuilder::new_with_nulls(col_def.storage_type, row_idx));
+            builder.push_py(&v, table, &col_name)?;
+            seen_this_row.insert(col_name);
+        }
+
+        // Pad any previously-seen columns omitted by this row with None/Null.
+        for (col_name, builder) in &mut builders {
+            if !seen_this_row.contains(col_name) {
+                builder.push_none();
+            }
+        }
+
+        row_idx += 1;
+    }
+
+    if row_idx == 0 {
+        return Ok(ExtractedBulkInput::Empty);
+    }
+
+    if builders.is_empty() {
+        if let Some(sf) = &sparse_from {
+            if let Some((target, source)) = sf.iter().next() {
+                return Err(ValidationError::new_err(format!(
+                    "{table}.{target}: sparse_from source column '{source}' not provided"
+                )));
+            }
+        }
+        return Ok(ExtractedBulkInput::EmptyDicts(row_idx));
+    }
+
+    let mut rust_cols: HashMap<String, BulkColumn> =
+        HashMap::with_capacity(builders.len() + sparse_from.as_ref().map_or(0, HashMap::len));
+    for (name, builder) in builders {
+        rust_cols.insert(name, builder.into_bulk_column());
+    }
+
+    if let Some(sf) = sparse_from {
+        for (target, source) in sf {
+            rust_cols.insert(
+                target,
+                BulkColumn::SparseFromText {
+                    source_column: source,
+                    vocab_mod: sparse_vocab_mod,
+                },
+            );
+        }
+    }
+
+    Ok(ExtractedBulkInput::Columns(rust_cols))
+}
+
+/// Tokenize and weight `text` using MongrelDB's native FNV-1a 32-bit sparse
+/// encoder (TF saturation + identifier/digit boost), returning sorted
+/// `[(token_id, weight), ...]` suitable for `txn.sparse_match(...)` or
+/// `txn.search(...)`.
+#[pyfunction]
+#[pyo3(signature = (text, vocab_mod=0))]
+fn sparse_terms_from_text(text: &Bound<'_, PyAny>, vocab_mod: u32) -> PyResult<Vec<(u32, f32)>> {
+    let bytes = py_text_to_bytes(text)?;
+    Ok(sparse_terms_from_text_v1(&bytes, vocab_mod))
+}
+
+/// Encode `text` directly into bincode 1.x `Vec<(u32, f32)>` bytes matching
+/// `SparseIndex`'s column storage format.
+#[pyfunction]
+#[pyo3(signature = (text, vocab_mod=0))]
+fn encode_sparse_text(
+    py: Python<'_>,
+    text: &Bound<'_, PyAny>,
+    vocab_mod: u32,
+) -> PyResult<Py<PyBytes>> {
+    let bytes = py_text_to_bytes(text)?;
+    let encoded = encode_sparse_text_v1(&bytes, vocab_mod);
+    Ok(PyBytes::new(py, &encoded).unbind())
+}
+
+/// Encode a batch of texts into sparse bincode bytes in Rust with the GIL
+/// released.
+#[pyfunction]
+#[pyo3(signature = (texts, vocab_mod=0))]
+fn encode_sparse_texts(
+    py: Python<'_>,
+    texts: &Bound<'_, PyAny>,
+    vocab_mod: u32,
+) -> PyResult<Vec<Py<PyBytes>>> {
+    let inputs: Vec<Vec<u8>> = texts
+        .try_iter()?
+        .map(|item| py_text_to_bytes(&item?))
+        .collect::<PyResult<_>>()?;
+    let encoded: Vec<Vec<u8>> = py.detach(move || {
+        inputs
+            .iter()
+            .map(|b| encode_sparse_text_v1(b, vocab_mod))
+            .collect()
+    });
+    Ok(encoded
+        .iter()
+        .map(|buf| PyBytes::new(py, buf).unbind())
+        .collect())
+}
+
 #[pymodule]
 fn mongreldb_kit_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDatabase>()?;
@@ -2664,6 +3234,9 @@ fn mongreldb_kit_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_wrapped(wrap_pyfunction!(encode_pk))?;
     m.add_wrapped(wrap_pyfunction!(encode_unique_key))?;
     m.add_wrapped(wrap_pyfunction!(encode_row_guard_key))?;
+    m.add_wrapped(wrap_pyfunction!(sparse_terms_from_text))?;
+    m.add_wrapped(wrap_pyfunction!(encode_sparse_text))?;
+    m.add_wrapped(wrap_pyfunction!(encode_sparse_texts))?;
 
     let py = m.py();
     m.add("ValidationError", py.get_type::<ValidationError>())?;

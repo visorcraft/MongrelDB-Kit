@@ -319,7 +319,7 @@ fn lower_kit_check(expression: &str, table: &KitTable) -> Result<CheckExpr> {
     Ok(lowered)
 }
 
-fn resolve_type(col: &Column) -> TypeId {
+pub(crate) fn resolve_type(col: &Column) -> TypeId {
     if let Some(variants) = &col.enum_values {
         return TypeId::Enum {
             variants: variants.to_vec().into(),
@@ -455,10 +455,47 @@ pub fn json_to_core(value: &Value, ty: ColumnType) -> Result<CoreValue> {
         Value::Null => CoreValue::Null,
         Value::Bool(b) => CoreValue::Bool(*b),
         Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
+            if matches!(
+                ty,
+                ColumnType::Int8
+                    | ColumnType::Int16
+                    | ColumnType::Int32
+                    | ColumnType::Int64
+                    | ColumnType::TimestampNanos
+            ) {
+                let i = n
+                    .as_i64()
+                    .ok_or_else(|| KitError::Validation(format!("expected integer for {ty:?}")))?;
+                let in_range = match ty {
+                    ColumnType::Int8 => i8::try_from(i).is_ok(),
+                    ColumnType::Int16 => i16::try_from(i).is_ok(),
+                    ColumnType::Int32 => i32::try_from(i).is_ok(),
+                    _ => true,
+                };
+                if !in_range {
+                    return Err(KitError::Validation(format!(
+                        "integer {i} out of range for {ty:?}"
+                    )));
+                }
+                CoreValue::Int64(i)
+            } else if matches!(ty, ColumnType::Float32 | ColumnType::Float64) {
+                let f = n
+                    .as_f64()
+                    .ok_or_else(|| KitError::Validation("expected finite float".into()))?;
+                if !f.is_finite() || (ty == ColumnType::Float32 && !(f as f32).is_finite()) {
+                    return Err(KitError::Validation("float value must be finite".into()));
+                }
+                CoreValue::Float64(f)
+            } else if let Some(i) = n.as_i64() {
                 CoreValue::Int64(i)
             } else {
-                CoreValue::Float64(n.as_f64().unwrap_or(f64::NAN))
+                let f = n
+                    .as_f64()
+                    .ok_or_else(|| KitError::Validation("expected finite number".into()))?;
+                if !f.is_finite() {
+                    return Err(KitError::Validation("number must be finite".into()));
+                }
+                CoreValue::Float64(f)
             }
         }
         Value::String(s) => CoreValue::Bytes(s.as_bytes().to_vec()),
@@ -469,13 +506,26 @@ pub fn json_to_core(value: &Value, ty: ColumnType) -> Result<CoreValue> {
                     let p = pair
                         .as_array()
                         .ok_or_else(|| KitError::Validation("sparse expects pairs".into()))?;
-                    let token =
-                        p.first().and_then(|v| v.as_u64()).ok_or_else(|| {
-                            KitError::Validation("sparse token must be u32".into())
-                        })? as u32;
-                    let weight = p.get(1).and_then(|v| v.as_f64()).ok_or_else(|| {
-                        KitError::Validation("sparse weight must be number".into())
-                    })? as f32;
+                    if p.len() != 2 {
+                        return Err(KitError::Validation(
+                            "sparse pair must have exactly 2 elements".into(),
+                        ));
+                    }
+                    let token_u64 = p[0]
+                        .as_u64()
+                        .ok_or_else(|| KitError::Validation("sparse token must be u32".into()))?;
+                    let token = u32::try_from(token_u64).map_err(|_| {
+                        KitError::Validation("sparse token out of u32 range".into())
+                    })?;
+                    let weight_f64 = p[1].as_f64().ok_or_else(|| {
+                        KitError::Validation("sparse weight must be finite number".into())
+                    })?;
+                    let weight = weight_f64 as f32;
+                    if !weight_f64.is_finite() || !weight.is_finite() {
+                        return Err(KitError::Validation(
+                            "sparse weight must be finite f32".into(),
+                        ));
+                    }
                     terms.push((token, weight));
                 }
                 CoreValue::Bytes(
@@ -484,21 +534,30 @@ pub fn json_to_core(value: &Value, ty: ColumnType) -> Result<CoreValue> {
             } else if ty == ColumnType::Embedding {
                 let mut vec = Vec::with_capacity(arr.len());
                 for v in arr {
-                    match v.as_f64() {
-                        Some(f) => vec.push(f as f32),
-                        None => {
-                            return Err(KitError::Validation("embedding expects numbers".into()))
-                        }
+                    let f64_val = v
+                        .as_f64()
+                        .ok_or_else(|| KitError::Validation("embedding expects numbers".into()))?;
+                    let f32_val = f64_val as f32;
+                    if !f64_val.is_finite() || !f32_val.is_finite() {
+                        return Err(KitError::Validation(
+                            "embedding values must be finite f32".into(),
+                        ));
                     }
+                    vec.push(f32_val);
                 }
                 CoreValue::Embedding(vec)
             } else if ty == ColumnType::Bytes {
                 let mut bytes = Vec::with_capacity(arr.len());
                 for v in arr {
-                    match v {
-                        Value::Number(n) => bytes.push(n.as_i64().unwrap_or(0) as u8),
-                        _ => return Err(KitError::Validation("bytes array expected".into())),
-                    }
+                    let b = v
+                        .as_i64()
+                        .and_then(|n| u8::try_from(n).ok())
+                        .ok_or_else(|| {
+                            KitError::Validation(
+                                "bytes array elements must be integers in 0..=255".into(),
+                            )
+                        })?;
+                    bytes.push(b);
                 }
                 CoreValue::Bytes(bytes)
             } else {

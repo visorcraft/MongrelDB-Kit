@@ -8,11 +8,15 @@ from contextlib import contextmanager
 from typing import Any, Iterable, Optional, Union
 
 from .mongreldb_kit_py import (
+    AuthNotRequiredError,
+    AuthRequiredError,
     ConflictError,
     DuplicateError,
     ForeignKeyError,
     IntegrityError,
+    InvalidCredentialsError,
     MigrationError,
+    PermissionDeniedError,
     RestrictError,
     StorageError,
     DatabaseLockedError,
@@ -34,6 +38,9 @@ from .mongreldb_kit_py import (
     encode_pk as _encode_pk,
     encode_unique_key as _encode_unique_key,
     encode_row_guard_key as _encode_row_guard_key,
+    sparse_terms_from_text as _sparse_terms_from_text,
+    encode_sparse_text as _encode_sparse_text,
+    encode_sparse_texts as _encode_sparse_texts,
 )
 from .mongreldb_kit_py import Database as _Database
 from .mongreldb_kit_py import Transaction as _Transaction
@@ -60,6 +67,7 @@ __all__ = [
     "float64",
     "json_col",
     "bytes_col",
+    "sparse_col",
     "timestamp",
     "datetime",
     "date",
@@ -80,11 +88,18 @@ __all__ = [
     "encode_pk",
     "encode_unique_key",
     "encode_row_guard_key",
+    "sparse_terms_from_text",
+    "encode_sparse_text",
+    "encode_sparse_texts",
+    "AuthNotRequiredError",
+    "AuthRequiredError",
     "ConflictError",
     "DuplicateError",
     "ForeignKeyError",
     "IntegrityError",
+    "InvalidCredentialsError",
     "MigrationError",
+    "PermissionDeniedError",
     "RestrictError",
     "StorageError",
     "DatabaseLockedError",
@@ -607,6 +622,45 @@ class Database:
         """
         return self._handle.explain(table, filter)
 
+    def bulk_load_columns(
+        self,
+        table: str,
+        columns: dict[str, Iterable[Any]],
+        *,
+        sparse_from: Optional[dict[str, str]] = None,
+        sparse_vocab_mod: int = 0,
+        checkpoint: bool = False,
+    ) -> int:
+        """Insert a columnar batch into ``table`` in a single durable transaction.
+
+        Passes typed column sequences straight into Rust/PyO3 without JSON
+        serialization, releases the GIL during bulk load (and optional native
+        sparse text encoding via ``sparse_from={"sparse_col": "text_col"}``),
+        and returns the number of inserted rows.
+        """
+        return self._handle.bulk_load_columns(
+            table, columns, sparse_from, sparse_vocab_mod, checkpoint
+        )
+
+    def bulk_load(
+        self,
+        table: str,
+        rows: Iterable[dict[str, Any]],
+        *,
+        sparse_from: Optional[dict[str, str]] = None,
+        sparse_vocab_mod: int = 0,
+        checkpoint: bool = False,
+    ) -> int:
+        """Insert a batch of row dicts into ``table`` in a single durable transaction.
+
+        Converts rows straight into native typed columns in Rust without JSON
+        round-trips, releases the GIL during ingest (and optional ``sparse_from``
+        text encoding / ``checkpoint``), and returns the inserted row count.
+        """
+        return self._handle.bulk_load(
+            table, rows, sparse_from, sparse_vocab_mod, checkpoint
+        )
+
     def close(self) -> None:
         """Close the database handle and release underlying resources."""
         self._handle.close()
@@ -1065,6 +1119,10 @@ def bytes_col(name: str, id: int, **kwargs: Any) -> dict[str, Any]:
     return column(name, id, "bytes", **kwargs)
 
 
+def sparse_col(name: str, id: int, **kwargs: Any) -> dict[str, Any]:
+    return column(name, id, "sparse", **kwargs)
+
+
 def timestamp(name: str, id: int, **kwargs: Any) -> dict[str, Any]:
     return column(name, id, "timestamp_nanos", **kwargs)
 
@@ -1444,3 +1502,24 @@ def embedding_source_generated_spec(
             "failure_policy": failure_policy,
         },
     }
+
+
+def sparse_terms_from_text(
+    text: Union[str, bytes, bytearray], vocab_mod: int = 0
+) -> list[tuple[int, float]]:
+    """Tokenize and weight ``text`` with MongrelDB's native FNV-1a sparse encoder."""
+    return _sparse_terms_from_text(text, vocab_mod)
+
+
+def encode_sparse_text(
+    text: Union[str, bytes, bytearray], vocab_mod: int = 0
+) -> bytes:
+    """Encode ``text`` into exact bincode ``Vec<(u32, f32)>`` bytes for ``SparseIndex``."""
+    return _encode_sparse_text(text, vocab_mod)
+
+
+def encode_sparse_texts(
+    texts: Iterable[Union[str, bytes, bytearray]], vocab_mod: int = 0
+) -> list[bytes]:
+    """Batch-encode texts into sparse bincode bytes in Rust with the GIL released."""
+    return _encode_sparse_texts(texts, vocab_mod)

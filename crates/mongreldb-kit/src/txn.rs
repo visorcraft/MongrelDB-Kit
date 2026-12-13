@@ -190,11 +190,6 @@ impl<'a> Transaction<'a> {
         pk_seen: Option<&mut HashSet<String>>,
         batch: Option<&mut BatchGuardCache>,
     ) -> Result<Row> {
-        // A primary key is "explicit" when the caller supplied all of its columns
-        // in the original input (before defaults are applied); only an explicit PK
-        // can collide. An auto-assigned (sequence) PK is guaranteed unique.
-        let pk_explicit = pk_is_explicit(t, &row);
-
         self.apply_defaults(&mut row, t)?;
         // Normalize any column still unset to explicit null, so the stored row and
         // the returned row agree (an omitted nullable column reads back as null).
@@ -202,6 +197,10 @@ impl<'a> Transaction<'a> {
             row.entry(col.name.clone()).or_insert(Value::Null);
         }
         mongreldb_kit_core::validation::validate_row_kit_only(t, &row)?;
+
+        // Check every resolved primary key (including sequence/defaulted keys,
+        // because an independent sequence counter can collide with explicit PKs).
+        let pk_needs_check = !t.primary_key.is_empty();
 
         // P6: split the batch cache into its disjoint field borrows so both the
         // immutable unique-guard slice and the mutable FK-parent map are
@@ -214,12 +213,12 @@ impl<'a> Transaction<'a> {
 
         // Validate all constraints before staging any writes.
         self.check_unique_constraints(t, &row, None, ug_slice)?;
-        self.check_pk(t, &row, pk_explicit, pk_seen)?;
+        self.check_pk(t, &row, pk_needs_check, pk_seen)?;
         self.check_foreign_keys(t, &row, fk_cache)?;
 
         // Stage guard rows + the application row atomically.
         self.reserve_unique_guards(t, &row, None)?;
-        self.reserve_pk_guard(t, &row, pk_explicit)?;
+        self.reserve_pk_guard(t, &row, pk_needs_check)?;
         self.touch_foreign_key_guards(t, &row)?;
 
         let cells = row_to_core_cells(&row, t)?;
@@ -1940,9 +1939,7 @@ fn pk_matches(values: &Map<String, Value>, pk_map: &Map<String, Value>, table: &
 
 /// Whether the caller supplied every primary-key column (non-null) in `row`.
 ///
-/// Mirrors the TypeScript kit's `pkExplicit` flag: a primary key whose columns
-/// all came from a sequence default (i.e. were not supplied) is auto-assigned and
-/// guaranteed unique, so it is neither checked nor guarded.
+/// Mirrors the TypeScript kit's `pkExplicit` flag for upsert guard reservations.
 fn pk_is_explicit(table: &KitTable, row: &Map<String, Value>) -> bool {
     !table.primary_key.is_empty()
         && table
