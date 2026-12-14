@@ -589,3 +589,70 @@ fn bulk_load_supports_enum_columns_and_defaulted_sparse_source_and_rejects_bad_i
         Err(KitError::Validation(_))
     ));
 }
+
+#[test]
+fn checkpoint_with_options_roundtrips_lz4_plain_and_zstd() {
+    use mongreldb_kit::{CheckpointOptions, RunCompression};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let schema = chunks_schema();
+    {
+        let db = Database::create(tmp.path(), schema.clone()).unwrap();
+        let mut cols = HashMap::new();
+        cols.insert(
+            "id".into(),
+            BulkColumn::Int64((0..64i64).map(Some).collect()),
+        );
+        cols.insert(
+            "pos".into(),
+            BulkColumn::Int64((0..64i64).map(|i| Some(i * 32)).collect()),
+        );
+        cols.insert(
+            "body".into(),
+            BulkColumn::Text(
+                (0..64)
+                    .map(|i| Some(format!("lz4 checkpoint chunk needle_{i} alpha beta")))
+                    .collect(),
+            ),
+        );
+        cols.insert(
+            "sparse".into(),
+            BulkColumn::SparseFromText {
+                source_column: "body".into(),
+                vocab_mod: 0,
+            },
+        );
+        assert_eq!(db.bulk_load_columns("chunks", cols).unwrap(), 64);
+
+        db.checkpoint_with_options(CheckpointOptions {
+            compression: RunCompression::Lz4,
+        })
+        .unwrap();
+        db.checkpoint_with_options(CheckpointOptions {
+            compression: RunCompression::Plain,
+        })
+        .unwrap();
+        db.checkpoint_with_options(CheckpointOptions {
+            compression: RunCompression::Zstd(1),
+        })
+        .unwrap();
+        assert!(db
+            .checkpoint_with_options(CheckpointOptions {
+                compression: RunCompression::Zstd(99),
+            })
+            .is_err());
+    }
+
+    let db = Database::open(tmp.path()).unwrap();
+    let tx = db.begin().unwrap();
+    let hits = tx
+        .sparse_match(
+            "chunks",
+            "sparse",
+            sparse_terms_from_text_v1(b"needle_42", 0),
+            5,
+        )
+        .unwrap();
+    assert!(!hits.is_empty());
+    assert_eq!(hits[0].values["id"], serde_json::json!(42));
+}

@@ -445,3 +445,45 @@ def test_bulk_load_all_default_empty_dicts_and_cyclic_json_rejected():
         db.close()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_checkpoint_compression_options_and_reopen():
+    tmp = tempfile.mkdtemp(prefix="mongrel_kit_ckpt_opt_")
+    try:
+        path = os.path.join(tmp, "db")
+        db = Database.create(path, chunks_schema())
+        n = db.bulk_load_columns(
+            "chunks",
+            {
+                "id": list(range(32)),
+                "pos_start": [i * 32 for i in range(32)],
+                "body": [f"checkpoint lz4 chunk {i} needle_{i}" for i in range(32)],
+            },
+            sparse_from={"sparse": "body"},
+            checkpoint=True,
+            checkpoint_compression="lz4",
+        )
+        assert n == 32
+        db.checkpoint(compression="plain")
+        db.checkpoint(compression="zstd", zstd_level=1)
+
+        with pytest.raises(ValidationError):
+            db.checkpoint(compression="bogus")
+        with pytest.raises(ValidationError):
+            db.checkpoint(compression="lz4", zstd_level=3)
+        with pytest.raises(ValidationError):
+            db.checkpoint(compression="zstd", zstd_level=99)
+        db.close()
+
+        db2 = Database.open(path)
+        with db2.begin() as tx:
+            hits = tx.sparse_match(
+                "chunks",
+                "sparse",
+                sparse_terms_from_text("needle_17"),
+                k=5,
+            )
+            assert hits and hits[0]["id"] == 17
+        db2.close()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)

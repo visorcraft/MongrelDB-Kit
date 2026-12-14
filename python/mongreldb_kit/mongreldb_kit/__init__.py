@@ -337,14 +337,20 @@ class Database:
         """
         return self._handle.vacuum()
 
-    def checkpoint(self) -> None:
+    def checkpoint(
+        self,
+        *,
+        compression: Optional[str] = None,
+        zstd_level: Optional[int] = None,
+    ) -> None:
         """Flush every table, compact, and drop rotated WAL segments.
 
         After this, the next open replays only a small active WAL segment.
-        Requires MongrelDB 0.64.18+. Credential-enforced databases need the
-        ``Ddl`` permission.
+        Optional ``compression`` selects ``"default"``, ``"plain"``/``"none"``,
+        ``"lz4"``, or ``"zstd"`` (with optional ``zstd_level`` in ``1..=22``).
+        Credential-enforced databases need the ``Ddl`` permission.
         """
-        self._handle.checkpoint()
+        self._handle.checkpoint(compression, zstd_level)
 
     def create_view(self, name: str, sql: str) -> None:
         """Create a SQL view (``CREATE VIEW <name> AS <select>``).
@@ -630,16 +636,25 @@ class Database:
         sparse_from: Optional[dict[str, str]] = None,
         sparse_vocab_mod: int = 0,
         checkpoint: bool = False,
+        checkpoint_compression: Optional[str] = None,
+        checkpoint_zstd_level: Optional[int] = None,
     ) -> int:
         """Insert a columnar batch into ``table`` in a single durable transaction.
 
         Passes typed column sequences straight into Rust/PyO3 without JSON
         serialization, releases the GIL during bulk load (and optional native
-        sparse text encoding via ``sparse_from={"sparse_col": "text_col"}``),
-        and returns the number of inserted rows.
+        sparse text encoding via ``sparse_from={"sparse_col": "text_col"}`` and
+        optional checkpointing with ``checkpoint_compression``), and returns
+        the number of inserted rows.
         """
         return self._handle.bulk_load_columns(
-            table, columns, sparse_from, sparse_vocab_mod, checkpoint
+            table,
+            columns,
+            sparse_from,
+            sparse_vocab_mod,
+            checkpoint,
+            checkpoint_compression,
+            checkpoint_zstd_level,
         )
 
     def bulk_load(
@@ -650,15 +665,24 @@ class Database:
         sparse_from: Optional[dict[str, str]] = None,
         sparse_vocab_mod: int = 0,
         checkpoint: bool = False,
+        checkpoint_compression: Optional[str] = None,
+        checkpoint_zstd_level: Optional[int] = None,
     ) -> int:
         """Insert a batch of row dicts into ``table`` in a single durable transaction.
 
         Converts rows straight into native typed columns in Rust without JSON
         round-trips, releases the GIL during ingest (and optional ``sparse_from``
-        text encoding / ``checkpoint``), and returns the inserted row count.
+        text encoding / ``checkpoint`` with ``checkpoint_compression``), and
+        returns the inserted row count.
         """
         return self._handle.bulk_load(
-            table, rows, sparse_from, sparse_vocab_mod, checkpoint
+            table,
+            rows,
+            sparse_from,
+            sparse_vocab_mod,
+            checkpoint,
+            checkpoint_compression,
+            checkpoint_zstd_level,
         )
 
     def close(self) -> None:

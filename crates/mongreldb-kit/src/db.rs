@@ -1633,6 +1633,18 @@ impl Database {
         self.inner.checkpoint().map_err(KitError::from)
     }
 
+    /// Like [`Self::checkpoint`], with operation-scoped compression options
+    /// (`Default`, `Plain`, `Lz4`, or `Zstd(level)`). Requires MongrelDB 0.69.0+.
+    /// Credential-enforced databases need the `Ddl` permission.
+    pub fn checkpoint_with_options(
+        &self,
+        options: mongreldb_core::CheckpointOptions,
+    ) -> Result<()> {
+        self.inner
+            .checkpoint_with_options(options)
+            .map_err(KitError::from)
+    }
+
     /// Create a SQL view (`CREATE VIEW <name> AS <select>`). The engine
     /// overwrites any existing view with the same name, so this also serves as
     /// replace. The view lives in the kit's long-lived SQL session — it is not

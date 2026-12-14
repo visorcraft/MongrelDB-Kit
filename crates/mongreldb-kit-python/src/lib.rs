@@ -5,9 +5,10 @@
 
 use mongreldb_kit::{
     encode_sparse_text_v1, sparse_terms_from_text_v1, ApproxAggKind, BulkColumn, CancelOutcome,
-    CancellationReason, Database, IncrementalAggKind, KitError, QueryErrorMetadata,
-    QueryExecutionOutcome, QueryId, QueryTerminalErrorCategory, QueryTerminalState,
-    SerializationOutcome, SqlOptions, SqlOutputLimits, SqlQueryHandle, SqlQueryPhase, Transaction,
+    CancellationReason, CheckpointOptions, Database, IncrementalAggKind, KitError,
+    QueryErrorMetadata, QueryExecutionOutcome, QueryId, QueryTerminalErrorCategory,
+    QueryTerminalState, RunCompression, SerializationOutcome, SqlOptions, SqlOutputLimits,
+    SqlQueryHandle, SqlQueryPhase, Transaction,
 };
 use mongreldb_kit_core::keys::{
     encode_pk as core_encode_pk, encode_row_guard_key as core_encode_row_guard_key,
@@ -1370,9 +1371,22 @@ impl PyDatabase {
     }
 
     /// Flush every table, compact, and drop rotated WAL segments.
-    /// Requires MongrelDB 0.64.18+.
-    fn checkpoint(&self) -> PyResult<()> {
-        self.require_db()?.checkpoint().map_err(map_err)
+    /// Optional `compression` selects `"default"`, `"plain"`/`"none"`, `"lz4"`,
+    /// or `"zstd"` (with optional `zstd_level` in `1..=22`). Releases the GIL.
+    #[pyo3(signature = (compression=None, zstd_level=None))]
+    fn checkpoint(
+        &self,
+        py: Python<'_>,
+        compression: Option<&str>,
+        zstd_level: Option<i32>,
+    ) -> PyResult<()> {
+        let db = self
+            .db
+            .clone()
+            .ok_or_else(|| PyRuntimeError::new_err("database already closed"))?;
+        let opts = parse_checkpoint_options(compression, zstd_level)?;
+        py.detach(move || db.checkpoint_with_options(opts))
+            .map_err(map_err)
     }
 
     /// Create a SQL view from a JSON spec `{"name": ..., "sql": "SELECT ..."}`.
@@ -1706,7 +1720,8 @@ impl PyDatabase {
     /// Insert a columnar batch directly into `table` in a single durable
     /// transaction without JSON round-trips. Releases the GIL during Rust
     /// sparse encoding, validation, bulk load, and optional checkpointing.
-    #[pyo3(signature = (table, columns, sparse_from=None, sparse_vocab_mod=0, checkpoint=false))]
+    #[pyo3(signature = (table, columns, sparse_from=None, sparse_vocab_mod=0, checkpoint=false, checkpoint_compression=None, checkpoint_zstd_level=None))]
+    #[allow(clippy::too_many_arguments)]
     fn bulk_load_columns(
         &self,
         py: Python<'_>,
@@ -1715,11 +1730,19 @@ impl PyDatabase {
         sparse_from: Option<HashMap<String, String>>,
         sparse_vocab_mod: u32,
         checkpoint: bool,
+        checkpoint_compression: Option<&str>,
+        checkpoint_zstd_level: Option<i32>,
     ) -> PyResult<usize> {
         let db = self
             .db
             .clone()
             .ok_or_else(|| PyRuntimeError::new_err("database already closed"))?;
+        let ckpt_opts =
+            if checkpoint || checkpoint_compression.is_some() || checkpoint_zstd_level.is_some() {
+                parse_checkpoint_options(checkpoint_compression, checkpoint_zstd_level)?
+            } else {
+                CheckpointOptions::default()
+            };
         if table.starts_with("__kit_") {
             return Err(ValidationError::new_err(format!(
                 "cannot bulk load into reserved internal table '{table}'"
@@ -1766,7 +1789,7 @@ impl PyDatabase {
             }
             let n = db.bulk_load_columns(&table_owned, rust_cols)?;
             if checkpoint {
-                db.checkpoint()?;
+                db.checkpoint_with_options(ckpt_opts)?;
             }
             Ok::<usize, KitError>(n)
         })
@@ -1776,7 +1799,8 @@ impl PyDatabase {
     /// Insert a sequence/iterable of row dicts directly into `table` in a
     /// single durable transaction without JSON round-trips. Releases the GIL
     /// during Rust sparse encoding, bulk load, and optional checkpointing.
-    #[pyo3(signature = (table, rows, sparse_from=None, sparse_vocab_mod=0, checkpoint=false))]
+    #[pyo3(signature = (table, rows, sparse_from=None, sparse_vocab_mod=0, checkpoint=false, checkpoint_compression=None, checkpoint_zstd_level=None))]
+    #[allow(clippy::too_many_arguments)]
     fn bulk_load(
         &self,
         py: Python<'_>,
@@ -1785,11 +1809,19 @@ impl PyDatabase {
         sparse_from: Option<HashMap<String, String>>,
         sparse_vocab_mod: u32,
         checkpoint: bool,
+        checkpoint_compression: Option<&str>,
+        checkpoint_zstd_level: Option<i32>,
     ) -> PyResult<usize> {
         let db = self
             .db
             .clone()
             .ok_or_else(|| PyRuntimeError::new_err("database already closed"))?;
+        let ckpt_opts =
+            if checkpoint || checkpoint_compression.is_some() || checkpoint_zstd_level.is_some() {
+                parse_checkpoint_options(checkpoint_compression, checkpoint_zstd_level)?
+            } else {
+                CheckpointOptions::default()
+            };
         if table.starts_with("__kit_") {
             return Err(ValidationError::new_err(format!(
                 "cannot bulk load into reserved internal table '{table}'"
@@ -1817,7 +1849,7 @@ impl PyDatabase {
                 }
             };
             if checkpoint {
-                db.checkpoint()?;
+                db.checkpoint_with_options(ckpt_opts)?;
             }
             Ok::<usize, KitError>(inserted)
         })
@@ -3324,6 +3356,53 @@ fn mongreldb_kit_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     set_code(m, "CapabilityUnsupportedError", "CAPABILITY_UNSUPPORTED")?;
 
     Ok(())
+}
+
+fn parse_checkpoint_options(
+    compression: Option<&str>,
+    zstd_level: Option<i32>,
+) -> PyResult<CheckpointOptions> {
+    let comp = match compression.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("default") => {
+            if zstd_level.is_some() {
+                return Err(ValidationError::new_err(
+                    "zstd_level may only be specified when compression='zstd'",
+                ));
+            }
+            RunCompression::Default
+        }
+        Some("plain") | Some("none") => {
+            if zstd_level.is_some() {
+                return Err(ValidationError::new_err(
+                    "zstd_level may only be specified when compression='zstd'",
+                ));
+            }
+            RunCompression::Plain
+        }
+        Some("lz4") => {
+            if zstd_level.is_some() {
+                return Err(ValidationError::new_err(
+                    "zstd_level may only be specified when compression='zstd'",
+                ));
+            }
+            RunCompression::Lz4
+        }
+        Some("zstd") => {
+            let level = zstd_level.unwrap_or(3);
+            if !(1..=22).contains(&level) {
+                return Err(ValidationError::new_err(format!(
+                    "zstd_level must be in 1..=22, got {level}"
+                )));
+            }
+            RunCompression::Zstd(level)
+        }
+        Some(other) => {
+            return Err(ValidationError::new_err(format!(
+                "unknown checkpoint compression '{other}'. Use: default, plain, none, lz4, zstd"
+            )));
+        }
+    };
+    Ok(CheckpointOptions { compression: comp })
 }
 
 fn parse_perm(s: &str) -> PyResult<mongreldb_kit::Permission> {

@@ -6,7 +6,7 @@ This guide shows how to define a schema, run migrations, and perform CRUD with t
 
 ```toml
 [dependencies]
-mongreldb-kit = "0.68.0"
+mongreldb-kit = "0.69.0"
 serde_json = "1"
 ```
 
@@ -421,6 +421,9 @@ db.sql_rows("SELECT * FROM active")?; // queries the view
 db.analyze()?;          // ensure_indexes_complete() on every table
 let reclaimed = db.vacuum()?; // compact_all() + gc(); does not rotate the WAL
 db.checkpoint()?;       // flush + compact + drop rotated WAL (0.64.18+)
+db.checkpoint_with_options(CheckpointOptions {
+    compression: RunCompression::Lz4,
+})?;                    // fast LZ4 run compression during checkpoint (0.69.0+)
 
 // Rename a table (engine + kit schema catalog + persisted).
 db.rename_table("widgets", "things")?;
@@ -749,7 +752,9 @@ cols.insert(
 );
 
 let inserted = db.bulk_load_columns("chunks", cols)?;
-db.checkpoint()?;
+db.checkpoint_with_options(CheckpointOptions {
+    compression: RunCompression::Lz4,
+})?;
 
 let q = sparse_terms_from_text_v1(b"telemetry", 0);
 let tx = db.begin()?;

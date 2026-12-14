@@ -475,7 +475,9 @@ next_id = db.reserve_auto_inc("orders")  # Optional[int]
 
 db.analyze()              # ensure_indexes_complete() on every table
 reclaimed = db.vacuum()   # compact_all() + gc(); does not rotate the WAL
-db.checkpoint()           # flush + compact + drop rotated WAL segments (0.64.18+)
+db.checkpoint()                         # flush + compact + drop rotated WAL segments (0.64.18+)
+db.checkpoint(compression="lz4")        # fast LZ4 run compression during checkpoint (0.69.0+)
+db.checkpoint(compression="zstd", zstd_level=1)
 
 db.rename_table("widgets", "things")  # engine + schema catalog + persisted
 db.compact_all(); db.compact_table("things")
@@ -776,6 +778,7 @@ count = db.bulk_load_columns(
     },
     sparse_from={"sparse": "body"},
     checkpoint=True,
+    checkpoint_compression="lz4",
 )
 assert count == 3
 

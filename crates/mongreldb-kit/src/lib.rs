@@ -31,9 +31,10 @@ pub use mongreldb_core::auth::{Permission, RoleEntry, UserEntry};
 pub use mongreldb_core::auth_state::{AuthState, RequiredPermission, TableAuthChecker};
 pub use mongreldb_core::cache::CacheStats;
 pub use mongreldb_core::{
-    encode_sparse_text_v1, sparse_terms_from_text_v1, CancellationReason, EmbeddingError,
-    EmbeddingModelMeta, EmbeddingNormalization, EmbeddingProvider, EmbeddingProviderRegistry,
-    EmbeddingSource as CoreEmbeddingSource, FixedVectorProvider, IndexBuildPolicy, TriggerConfig,
+    encode_sparse_text_v1, sparse_terms_from_text_v1, CancellationReason, CheckpointOptions,
+    EmbeddingError, EmbeddingModelMeta, EmbeddingNormalization, EmbeddingProvider,
+    EmbeddingProviderRegistry, EmbeddingSource as CoreEmbeddingSource, FixedVectorProvider,
+    IndexBuildPolicy, RunCompression, TriggerConfig,
 };
 pub use mongreldb_query::{
     CancelOutcome, QueryId, QueryTerminalErrorCategory, QueryTerminalState, SerializationOutcome,
