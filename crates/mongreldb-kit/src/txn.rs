@@ -1557,10 +1557,10 @@ impl<'a> Transaction<'a> {
 
     fn parent_exists(&self, table: &str, pk_map: &Map<String, Value>) -> Result<bool> {
         let t = self.require_table(table)?;
-        if self.has_staged_for(table) {
-            let rows = self.snapshot_rows(table)?;
-            return Ok(rows.iter().any(|r| pk_matches(&r.values, pk_map, t)));
-        }
+        // Committed rows only. Every caller also checks `staged_row_exists`,
+        // so a transaction that has already staged a row must not snapshot
+        // the table here: that re-materializes every committed payload once
+        // per later insert (quadratic for a batch of wide rows).
         // Kit Priority 1 pushdown: O(1) HOT probe instead of O(N) full scan for
         // FK parent existence checks.
         if let Some(conditions) = crate::pushdown::pk_conditions(t, pk_map) {
