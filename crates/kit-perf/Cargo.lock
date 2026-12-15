@@ -2179,9 +2179,9 @@ dependencies = [
 
 [[package]]
 name = "mongreldb-core"
-version = "0.69.0"
+version = "0.69.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ccec01c1c378d0303f7a6385c95d7ec713220db205cd4cf6c85f117c3185e640"
+checksum = "ece74fe0fc43796cb46ff4114e73a1b9659ce0ce3621ca52f785d74f93e4c026"
 dependencies = [
  "aes-gcm",
  "arc-swap",
@@ -2220,16 +2220,16 @@ dependencies = [
 
 [[package]]
 name = "mongreldb-fault"
-version = "0.69.0"
+version = "0.69.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f0a1b984c1227f95820a0ddee48e47b30a071f2ddfd6d9598f6757fefd0c66d"
+checksum = "2f797a49c90755351db6f56d61056c5926863b4bea1ef68bfe411f6205fdb16b"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "mongreldb-kit"
-version = "0.69.0"
+version = "0.69.1"
 dependencies = [
  "arrow",
  "bincode",
@@ -2247,7 +2247,7 @@ dependencies = [
 
 [[package]]
 name = "mongreldb-kit-core"
-version = "0.69.0"
+version = "0.69.1"
 dependencies = [
  "hex",
  "regex",
@@ -2260,9 +2260,9 @@ dependencies = [
 
 [[package]]
 name = "mongreldb-log"
-version = "0.69.0"
+version = "0.69.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14634b6bf0d3c8d652082991e0ecfd243f1a2244d239dd780788a998438e53aa"
+checksum = "b0ebb1aa2eba10c59f297d3de60e121747252d421c6dc1dd81902877930c50bc"
 dependencies = [
  "mongreldb-types",
  "serde",
@@ -2272,9 +2272,9 @@ dependencies = [
 
 [[package]]
 name = "mongreldb-query"
-version = "0.69.0"
+version = "0.69.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc6e593ec1b8e1ed81106e8d351638455037342b77dea1ee9327e4458c448c9b"
+checksum = "9147df787985e131e913780e723c25e16d0c08942b459ae47b5176f1195ecc86"
 dependencies = [
  "aes-gcm",
  "arrow",
@@ -2299,9 +2299,9 @@ dependencies = [
 
 [[package]]
 name = "mongreldb-types"
-version = "0.69.0"
+version = "0.69.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95cb87c44e2bd83999c1b05842ea0468536444c762cd2e1ef3e9a7b71aff9186"
+checksum = "4822f6ec54612bfd0787c9629a09ca6a1513cde7535b00ffcf001c64caad598d"
 dependencies = [
  "getrandom 0.4.3",
  "serde",
