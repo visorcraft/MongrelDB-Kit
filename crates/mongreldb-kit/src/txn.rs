@@ -71,8 +71,9 @@ enum StagedOp {
         row_id: u64,
         values: Map<String, Value>,
     },
-    /// A delete staged in this transaction. Tracked so `staged_row_exists`
-    /// can ignore rows removed earlier in the same transaction.
+    /// A delete staged in this transaction. Tracked so a later insert of the
+    /// same key in this transaction does not look like a duplicate of the
+    /// still-committed row.
     Delete {
         table: String,
         pk: String,
@@ -1435,10 +1436,7 @@ impl<'a> Transaction<'a> {
                         false
                     }
                 }
-                None => {
-                    self.parent_exists(&table.name, values)?
-                        || self.staged_row_exists(table, values)
-                }
+                None => self.row_visible(table, values)?,
             };
             if duplicate {
                 return Err(KitError::Duplicate(format!(
@@ -1517,14 +1515,12 @@ impl<'a> Transaction<'a> {
                 if let Some(&hit) = cache.get(&cache_key) {
                     hit
                 } else {
-                    let hit = self.parent_exists(&fk.references_table, &parent_pk_map)?
-                        || self.staged_row_exists(parent, &parent_pk_map);
+                    let hit = self.row_visible(parent, &parent_pk_map)?;
                     cache.insert(cache_key, hit);
                     hit
                 }
             } else {
-                self.parent_exists(&fk.references_table, &parent_pk_map)?
-                    || self.staged_row_exists(parent, &parent_pk_map)
+                self.row_visible(parent, &parent_pk_map)?
             };
             if exists {
                 continue;
@@ -1555,12 +1551,60 @@ impl<'a> Transaction<'a> {
         Ok(())
     }
 
+    /// Whether `pk_map` is visible, overlaying this transaction's staged ops
+    /// for that key only. A staged delete or truncate hides a committed row;
+    /// a staged insert or update shows one that is not committed yet. Keys
+    /// this transaction has not touched fall through to the committed probe.
+    /// The staged walk is the transaction's own op list, not a table snapshot.
+    fn row_visible(&self, table: &KitTable, pk_map: &Map<String, Value>) -> Result<bool> {
+        if let Some(visible) = self.staged_visibility(table, pk_map) {
+            return Ok(visible);
+        }
+        self.parent_exists(&table.name, pk_map)
+    }
+
+    /// Latest staged effect on this key, if any staged op touched it.
+    fn staged_visibility(&self, table: &KitTable, pk_map: &Map<String, Value>) -> Option<bool> {
+        let target = encode_pk(&pk_components(table, pk_map));
+        let mut decision = None;
+        for staged in &self.staged {
+            match staged {
+                StagedOp::Truncate { table: name } if name == &table.name => {
+                    decision = Some(false);
+                }
+                StagedOp::Delete { table: name, pk } if name == &table.name && pk == &target => {
+                    decision = Some(false);
+                }
+                StagedOp::Insert {
+                    table: name,
+                    values,
+                } if name == &table.name && pk_matches(values, pk_map, table) => {
+                    decision = Some(true);
+                }
+                StagedOp::Update {
+                    table: name,
+                    old_pk,
+                    values,
+                    ..
+                } if name == &table.name => {
+                    if pk_matches(values, pk_map, table) {
+                        decision = Some(true);
+                    } else if old_pk == &target {
+                        decision = Some(false);
+                    }
+                }
+                _ => {}
+            }
+        }
+        decision
+    }
+
     fn parent_exists(&self, table: &str, pk_map: &Map<String, Value>) -> Result<bool> {
         let t = self.require_table(table)?;
-        // Committed rows only. Every caller also checks `staged_row_exists`,
-        // so a transaction that has already staged a row must not snapshot
-        // the table here: that re-materializes every committed payload once
-        // per later insert (quadratic for a batch of wide rows).
+        // Committed rows only. Callers that must see this transaction go
+        // through `row_visible`, which answers from staged ops first. A
+        // committed miss must not snapshot the table: that re-materializes
+        // every payload once per later insert.
         // Kit Priority 1 pushdown: O(1) HOT probe instead of O(N) full scan for
         // FK parent existence checks.
         if let Some(conditions) = crate::pushdown::pk_conditions(t, pk_map) {
@@ -1571,39 +1615,6 @@ impl<'a> Transaction<'a> {
         }
         let rows = self.snapshot_rows(table)?;
         Ok(rows.iter().any(|r| pk_matches(&r.values, pk_map, t)))
-    }
-
-    /// Whether a row identified by `pk_map` exists in `table`'s in-flight staging
-    /// for this transaction. Replays the staging in order (table-scoped) so a row
-    /// inserted and then deleted within the same transaction is not treated as
-    /// present. Used both for foreign-key parent checks and for the single-column
-    /// primary-key duplicate check.
-    fn staged_row_exists(&self, table: &KitTable, pk_map: &Map<String, Value>) -> bool {
-        let target = encode_pk(&pk_components(table, pk_map));
-        let mut exists = false;
-        for staged in &self.staged {
-            match staged {
-                StagedOp::Insert { table: t, values }
-                | StagedOp::Update {
-                    table: t, values, ..
-                } => {
-                    if t == &table.name && pk_matches(values, pk_map, table) {
-                        exists = true;
-                    }
-                }
-                StagedOp::Delete { table: t, pk } => {
-                    if t == &table.name && *pk == target {
-                        exists = false;
-                    }
-                }
-                StagedOp::Truncate { table: t } => {
-                    if t == &table.name {
-                        exists = false;
-                    }
-                }
-            }
-        }
-        exists
     }
 
     // ── row guards ─────────────────────────────────────────────────────────
