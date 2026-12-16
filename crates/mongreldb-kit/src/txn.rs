@@ -47,6 +47,12 @@ use serde_json::{Map, Value};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
+/// Sentinel `row_id` for rows inserted earlier in the same transaction that do
+/// not yet have a committed engine `RowId`. `mongreldb-core` forbids
+/// `RowId(u64::MAX)` in persisted tables, so this can never collide with a
+/// committed row (unlike `0`, which is the first committed row in every table).
+const UNCOMMITTED_ROW_ID: u64 = u64::MAX;
+
 /// A kit transaction.
 pub struct Transaction<'a> {
     db: &'a crate::db::Database,
@@ -54,6 +60,9 @@ pub struct Transaction<'a> {
     staged: Vec<StagedOp>,
     /// Unique keys reserved within this (uncommitted) transaction.
     staged_unique: Vec<StagedUnique>,
+    /// Committed `__kit_unique_keys` row ids deleted within this transaction,
+    /// hidden from in-transaction uniqueness and composite-PK checks.
+    deleted_unique_guards: HashSet<u64>,
     /// Row-guard keys already touched in this transaction (dedupe).
     touched_guards: HashSet<String>,
     next_temp_id: u64,
@@ -113,6 +122,7 @@ impl<'a> Transaction<'a> {
             core,
             staged: Vec::new(),
             staged_unique: Vec::new(),
+            deleted_unique_guards: HashSet::new(),
             touched_guards: HashSet::new(),
             next_temp_id: 1,
         }
@@ -255,8 +265,11 @@ impl<'a> Transaction<'a> {
             .any(|o| o.foreign_keys.iter().any(|fk| fk.references_table == table));
         if t.unique_constraints.is_empty()
             && t.check_constraints.is_empty()
+            && t.foreign_keys.is_empty()
             && !has_inbound_fk
             && t.primary_key.len() == 1
+            && !patch.contains_key(&t.primary_key[0])
+            && self.staged_visibility(&t, &pk_map).is_none()
         {
             return self.update_fast(table, &t, &pk_map, patch);
         }
@@ -275,23 +288,42 @@ impl<'a> Transaction<'a> {
         }
         self.apply_update_defaults(&mut values, &patch_keys, &t);
         mongreldb_kit_core::validation::validate_row_kit_only(&t, &values)?;
+        let old_pk = encoded_pk_for(&t, &old_row.values);
+        let new_pk = encoded_pk_for(&t, &values);
+        let pk_changed = old_pk != new_pk;
+        if pk_changed {
+            self.check_pk(&t, &values, true, None)?;
+        }
+        if old_row.row_id == UNCOMMITTED_ROW_ID && (pk_changed || t.primary_key.len() != 1) {
+            return Err(KitError::Validation(format!(
+                "cannot change primary key or update a composite-PK row already inserted or updated in the same transaction on {table}; commit first"
+            )));
+        }
         self.check_unique_constraints(&t, &values, Some(&old_row.values), None)?;
         self.check_foreign_keys(&t, &values, None)?;
 
-        // Reserve new unique keys and delete stale ones.
-        self.reserve_unique_guards(&t, &values, Some(&old_row.values))?;
+        // Reserve new unique/PK keys and delete stale ones.
+        if pk_changed {
+            self.delete_unique_guards_for_owner(&t, &old_pk)?;
+            self.reserve_unique_guards(&t, &values, None)?;
+            self.reserve_pk_guard(&t, &values, true)?;
+        } else {
+            self.reserve_unique_guards(&t, &values, Some(&old_row.values))?;
+        }
         self.touch_foreign_key_guards(&t, &values)?;
 
         let cells = row_to_core_cells(&values, &t)?;
-        self.core
-            .delete(table, RowId(old_row.row_id))
-            .map_err(KitError::from)?;
+        if old_row.row_id != UNCOMMITTED_ROW_ID {
+            self.core
+                .delete(table, RowId(old_row.row_id))
+                .map_err(KitError::from)?;
+        }
         self.core.put(table, cells).map_err(KitError::from)?;
         let temp_id = self.alloc_temp_id();
         self.staged.push(StagedOp::Update {
             table: table.to_string(),
-            old_pk: encoded_pk_for(&t, &old_row.values),
-            row_id: old_row.row_id,
+            old_pk,
+            row_id: UNCOMMITTED_ROW_ID,
             values: values.clone(),
         });
         Ok(Row {
@@ -383,25 +415,25 @@ impl<'a> Transaction<'a> {
             })
             .collect();
 
-        // Stage a single PUT.
-        self.core
-            .put(table, merged_cells.clone())
-            .map_err(KitError::from)?;
-
-        // Build the Kit JSON return value from the merged cells.
+        // Build and validate the Kit JSON row before staging the write.
         let core_row = CoreRow {
             row_id,
             committed_epoch: Epoch(0),
             commit_ts: None,
-            columns: merged_cells.into_iter().collect(),
+            columns: merged_cells.iter().cloned().collect(),
             deleted: false,
         };
         let kit_row = crate::schema::core_row_to_json(&core_row, t)?;
+        mongreldb_kit_core::validation::validate_row_kit_only(t, &kit_row.values)?;
+
+        // Stage a single PUT.
+        self.core.put(table, merged_cells).map_err(KitError::from)?;
+
         let temp_id = self.alloc_temp_id();
         self.staged.push(StagedOp::Update {
             table: table.to_string(),
             old_pk: encoded_pk_for(t, pk_map),
-            row_id: 0,
+            row_id: UNCOMMITTED_ROW_ID,
             values: kit_row.values.clone(),
         });
         Ok(Row {
@@ -426,6 +458,26 @@ impl<'a> Transaction<'a> {
                     .join(", ")
             );
             return Err(KitError::Restrict(msg));
+        }
+
+        if row.row_id == UNCOMMITTED_ROW_ID {
+            return Err(KitError::Validation(format!(
+                "cannot delete a row in {table} already inserted or updated in the same transaction; commit first"
+            )));
+        }
+        for del in &plan.delete {
+            if del.table == table {
+                continue;
+            }
+            let key = format!("{}:{}", del.table, del.pk);
+            if let Some(child_row) = row_cache.get(&key) {
+                if child_row.row_id == UNCOMMITTED_ROW_ID {
+                    return Err(KitError::Validation(format!(
+                        "cannot cascade-delete a row in {} already inserted or updated in the same transaction; commit first",
+                        del.table
+                    )));
+                }
+            }
         }
 
         // Apply set-null updates first, then cascade deletes, finally the target.
@@ -485,7 +537,11 @@ impl<'a> Transaction<'a> {
             .iter()
             .filter(|o| o.name != table)
             .any(|o| o.foreign_keys.iter().any(|fk| fk.references_table == table));
-        if t.unique_constraints.is_empty() && !has_inbound_fk && t.primary_key.len() == 1 {
+        if t.unique_constraints.is_empty()
+            && !has_inbound_fk
+            && t.primary_key.len() == 1
+            && self.staged_visibility(&t, &pk_map).is_none()
+        {
             let pk_name = &t.primary_key[0];
             if let Some(pk_col) = t.column(pk_name) {
                 let pk_json = pk_map.get(pk_name).cloned().unwrap_or(Value::Null);
@@ -593,7 +649,7 @@ impl<'a> Transaction<'a> {
                 self.staged.push(StagedOp::Update {
                     table: table.to_string(),
                     old_pk: encoded_pk_for(&t, &old.values),
-                    row_id: old.row_id,
+                    row_id: UNCOMMITTED_ROW_ID,
                     values: merged.clone(),
                 });
                 project_returning(
@@ -640,6 +696,7 @@ impl<'a> Transaction<'a> {
         let t = self.require_table(table)?.clone();
         let rows = self.select(&Query::Select(select_all(table, filter)))?;
         let mut updates = Vec::with_capacity(rows.len());
+        let mut uncommitted_puts = Vec::new();
         let mut out = Vec::with_capacity(rows.len());
         let patch_keys: HashSet<String> = patch.keys().cloned().collect();
         for row in rows {
@@ -651,17 +708,38 @@ impl<'a> Transaction<'a> {
             }
             self.apply_update_defaults(&mut values, &patch_keys, &t);
             mongreldb_kit_core::validation::validate_row_kit_only(&t, &values)?;
+            let old_pk = encoded_pk_for(&t, &row.values);
+            let new_pk = encoded_pk_for(&t, &values);
+            let pk_changed = old_pk != new_pk;
+            if pk_changed {
+                self.check_pk(&t, &values, true, None)?;
+            }
+            if row.row_id == UNCOMMITTED_ROW_ID && (pk_changed || t.primary_key.len() != 1) {
+                return Err(KitError::Validation(format!(
+                    "cannot change primary key or update a composite-PK row already inserted or updated in the same transaction on {table}; commit first"
+                )));
+            }
             self.check_unique_constraints(&t, &values, Some(&row.values), None)?;
             self.check_foreign_keys(&t, &values, None)?;
-            self.reserve_unique_guards(&t, &values, Some(&row.values))?;
+            if pk_changed {
+                self.delete_unique_guards_for_owner(&t, &old_pk)?;
+                self.reserve_unique_guards(&t, &values, None)?;
+                self.reserve_pk_guard(&t, &values, true)?;
+            } else {
+                self.reserve_unique_guards(&t, &values, Some(&row.values))?;
+            }
             self.touch_foreign_key_guards(&t, &values)?;
 
             let cells = row_to_core_cells(&values, &t)?;
-            updates.push((RowId(row.row_id), cells));
+            if row.row_id == UNCOMMITTED_ROW_ID {
+                uncommitted_puts.push(cells);
+            } else {
+                updates.push((RowId(row.row_id), cells));
+            }
             self.staged.push(StagedOp::Update {
                 table: table.to_string(),
-                old_pk: encoded_pk_for(&t, &row.values),
-                row_id: row.row_id,
+                old_pk,
+                row_id: UNCOMMITTED_ROW_ID,
                 values: values.clone(),
             });
             out.push(project_returning(
@@ -676,6 +754,9 @@ impl<'a> Transaction<'a> {
             self.core
                 .update_many(table, updates)
                 .map_err(KitError::from)?;
+        }
+        for cells in uncommitted_puts {
+            self.core.put(table, cells).map_err(KitError::from)?;
         }
         Ok(out)
     }
@@ -1281,6 +1362,9 @@ impl<'a> Transaction<'a> {
         owner_pk: &str,
     ) -> Result<()> {
         for guard in committed {
+            if self.deleted_unique_guards.contains(&guard.row_id.0) {
+                continue;
+            }
             if internal_bytes(guard, cols::UQ_ENCODED).as_deref() == Some(key) {
                 let g_table = internal_bytes(guard, cols::UQ_OWNER_TABLE).unwrap_or_default();
                 let g_pk = internal_bytes(guard, cols::UQ_OWNER_PK).unwrap_or_default();
@@ -1361,7 +1445,9 @@ impl<'a> Transaction<'a> {
     fn delete_unique_guard(&mut self, encoded_key: &str) -> Result<()> {
         let committed = self.internal_rows(UNIQUE_KEYS)?;
         for guard in &committed {
-            if internal_bytes(guard, cols::UQ_ENCODED).as_deref() == Some(encoded_key) {
+            if internal_bytes(guard, cols::UQ_ENCODED).as_deref() == Some(encoded_key)
+                && self.deleted_unique_guards.insert(guard.row_id.0)
+            {
                 self.core
                     .delete(UNIQUE_KEYS, guard.row_id)
                     .map_err(KitError::from)?;
@@ -1387,6 +1473,7 @@ impl<'a> Transaction<'a> {
                 && g_pk == owner_pk
                 && (constraint_names.contains(g_constraint.as_str())
                     || g_constraint == pk_guard_constraint(table))
+                && self.deleted_unique_guards.insert(guard.row_id.0)
             {
                 self.core
                     .delete(UNIQUE_KEYS, guard.row_id)
@@ -1454,6 +1541,9 @@ impl<'a> Transaction<'a> {
         let owner_pk = encoded_pk_for(table, values);
         let committed = self.internal_rows(UNIQUE_KEYS)?;
         for guard in &committed {
+            if self.deleted_unique_guards.contains(&guard.row_id.0) {
+                continue;
+            }
             if internal_bytes(guard, cols::UQ_ENCODED).as_deref() == Some(key.as_str()) {
                 return Err(KitError::Duplicate(format!(
                     "primary key {} on {}",
@@ -1676,7 +1766,7 @@ impl<'a> Transaction<'a> {
                     let pk = encoded_pk_for(table, values);
                     rows.retain(|r| encoded_pk_for(table, &r.values) != pk);
                     rows.push(Row {
-                        row_id: 0,
+                        row_id: UNCOMMITTED_ROW_ID,
                         values: values.clone(),
                     });
                 }
@@ -1716,7 +1806,7 @@ impl<'a> Transaction<'a> {
     fn delete_all_guards_for_table(&mut self, table: &KitTable) -> Result<()> {
         for guard in self.internal_rows(UNIQUE_KEYS)? {
             let owner_table = internal_bytes(&guard, cols::UQ_OWNER_TABLE).unwrap_or_default();
-            if owner_table == table.name {
+            if owner_table == table.name && self.deleted_unique_guards.insert(guard.row_id.0) {
                 self.core
                     .delete(UNIQUE_KEYS, guard.row_id)
                     .map_err(KitError::from)?;
@@ -1802,9 +1892,16 @@ impl<'a> Transaction<'a> {
         // re-reserved after `delete_guards_for` clears it.
         self.delete_guards_for(&child_table, &child_row.values)?;
         let cells = row_to_core_cells(&values, &child_table)?;
-        self.core
-            .delete(&set_null.table, RowId(child_row.row_id))
-            .map_err(KitError::from)?;
+        if child_row.row_id != UNCOMMITTED_ROW_ID {
+            self.core
+                .delete(&set_null.table, RowId(child_row.row_id))
+                .map_err(KitError::from)?;
+        } else if child_table.primary_key.len() != 1 {
+            return Err(KitError::Validation(format!(
+                "cannot set-null a composite-PK row in {} inserted in the same transaction; commit first",
+                set_null.table
+            )));
+        }
         self.core
             .put(&set_null.table, cells)
             .map_err(KitError::from)?;
@@ -1816,7 +1913,7 @@ impl<'a> Transaction<'a> {
         self.staged.push(StagedOp::Update {
             table: set_null.table.clone(),
             old_pk: encoded_pk_for(&child_table, &child_row.values),
-            row_id: child_row.row_id,
+            row_id: UNCOMMITTED_ROW_ID,
             values: values.clone(),
         });
         Ok(())

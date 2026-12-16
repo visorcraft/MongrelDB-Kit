@@ -405,7 +405,11 @@ pub(crate) fn to_core_flags(table: &KitTable, column: &Column) -> ColumnFlags {
     if column.nullable {
         flags = flags.with(ColumnFlags::NULLABLE);
     }
-    if table.primary_key.contains(&column.name) || column.primary_key {
+    // Core tables support at most one native primary-key column; composite
+    // primary keys are enforced via `__pk_<table>` guard rows in Kit.
+    if (table.primary_key.len() == 1 && table.primary_key[0] == column.name)
+        || (table.primary_key.len() <= 1 && column.primary_key)
+    {
         flags = flags.with(ColumnFlags::PRIMARY_KEY);
     }
     if column.encrypted {

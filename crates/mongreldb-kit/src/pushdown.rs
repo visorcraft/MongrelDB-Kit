@@ -353,12 +353,15 @@ pub fn pk_conditions(table: &KitTable, pk_map: &Map<String, Value>) -> Option<Ve
         if table.primary_key.len() == 1 {
             // Single-column PK: use HOT for O(1) lookup.
             conditions.push(Condition::Pk(key));
-        } else {
-            // Composite PK: use bitmap eq on each PK column.
+        } else if has_declared_bitmap_index(table, pk_name) {
+            // Composite PK: use bitmap eq only when a bitmap index backs this
+            // column; otherwise fall back to scanning visible rows.
             conditions.push(Condition::BitmapEq {
                 column_id: col.id as u16,
                 value: key,
             });
+        } else {
+            return None;
         }
     }
     Some(conditions)
@@ -370,11 +373,6 @@ pub fn pk_conditions(table: &KitTable, pk_map: &Map<String, Value>) -> Option<Ve
 /// unique constraint). Mirrors the logic in `schema::to_core_schema`.
 fn has_bitmap_index(table: &KitTable, col_name: &str) -> bool {
     table.indexes.iter().any(|idx| {
-        // Only a real bitmap index (the default kind) backs `BitmapEq`/
-        // `BitmapIn`. A `LearnedRange`/`Ann`/`Fm`/`Sparse`/`MinHash` index
-        // on the same column does NOT — the engine returns an empty set
-        // for `BitmapEq` against a non-bitmap column, so treating those as
-        // bitmaps here would silently drop matching rows.
         // Only a real bitmap index (the default kind) backs `BitmapEq`/
         // `BitmapIn`. A `LearnedRange`/`Ann`/`Fm`/`Sparse`/`MinHash` index
         // on the same column does NOT — the engine returns an empty set
@@ -397,7 +395,7 @@ pub(crate) fn has_declared_bitmap_index(table: &KitTable, col_name: &str) -> boo
     table
         .indexes
         .iter()
-        .any(|idx| idx.columns.iter().any(|c| c == col_name))
+        .any(|idx| idx.kind == KitIndexKind::Bitmap && idx.columns.iter().any(|c| c == col_name))
         || table
             .unique_constraints
             .iter()
