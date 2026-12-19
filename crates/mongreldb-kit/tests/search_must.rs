@@ -205,12 +205,12 @@ fn must_filters_are_exact() {
     let expr = Expr::IsNull(Box::new(Expr::Column("rank".into())));
     assert_eq!(
         search_ids(&db, must(&db, &expr)),
-        truth(&db, |v| v.get("rank").map_or(true, Value::is_null))
+        truth(&db, |v| v.get("rank").is_none_or(Value::is_null))
     );
     let expr = Expr::IsNotNull(Box::new(Expr::Column("rank".into())));
     assert_eq!(
         search_ids(&db, must(&db, &expr)),
-        truth(&db, |v| v.get("rank").map_or(false, |r| !r.is_null()))
+        truth(&db, |v| v.get("rank").is_some_and(|r| !r.is_null()))
     );
 
     // Conjunction of two index-served conditions.
@@ -294,6 +294,6 @@ fn must_filters_stay_exact_after_updates_and_deletes() {
     let expr = Expr::IsNotNull(Box::new(Expr::Column("rank".into())));
     assert_eq!(
         search_ids(&db, must(&db, &expr)),
-        truth(&db, |v| v.get("rank").map_or(false, |r| !r.is_null()))
+        truth(&db, |v| v.get("rank").is_some_and(|r| !r.is_null()))
     );
 }
