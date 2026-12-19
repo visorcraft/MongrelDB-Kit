@@ -30,6 +30,9 @@ pub use migrate::migrate;
 pub use mongreldb_core::auth::{Permission, RoleEntry, UserEntry};
 pub use mongreldb_core::auth_state::{AuthState, RequiredPermission, TableAuthChecker};
 pub use mongreldb_core::cache::CacheStats;
+// Re-exported so bindings can build `SearchSpec::must` without a direct
+// `mongreldb-core` dependency.
+pub use mongreldb_core::query::Condition;
 pub use mongreldb_core::{
     encode_sparse_text_v1, sparse_terms_from_text_v1, CancellationReason, CheckpointOptions,
     EmbeddingError, EmbeddingModelMeta, EmbeddingNormalization, EmbeddingProvider,

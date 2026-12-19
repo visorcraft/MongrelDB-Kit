@@ -534,6 +534,43 @@ def test_ann():
         db.close()
 
 
+def test_search_must():
+    raw = load_json("search_must.json")
+    table = raw["schema"]["tables"][0]["name"]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db = kit.Database.create(tmp, raw["schema"])
+        for row in raw["rows"]:
+            txn = db.begin()
+            txn.insert(table, row)
+            txn.commit()
+
+        for scenario in raw["scenarios"]:
+            spec = {"retrievers": [raw["retriever"]], "limit": raw["limit"]}
+            if "must" in scenario:
+                spec["must"] = scenario["must"]
+
+            txn = db.begin()
+            try:
+                hits = txn.search(table, spec)
+            except Exception as exc:
+                txn.rollback()
+                expected = scenario.get("expect_error")
+                assert expected, f"{scenario['name']} unexpected error: {exc}"
+                assert error_code(exc) == expected, (
+                    f"{scenario['name']} error mismatch: "
+                    f"{error_code(exc)} != {expected}"
+                )
+                continue
+            txn.commit()
+
+            ids = sorted(hit["values"]["id"] for hit in hits)
+            assert ids == sorted(scenario["expect_ids"]), (
+                f"{scenario['name']}: {ids} != {sorted(scenario['expect_ids'])}"
+            )
+        db.close()
+
+
 def test_null_filter():
     raw = load_json("null_filter.json")
     expected = load_json("expected/null_filter.json")

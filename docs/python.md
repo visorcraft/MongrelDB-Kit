@@ -795,6 +795,48 @@ I/O error during the post-commit checkpoint surfaces after the batch has already
 committed, so retrying the same batch with explicit primary keys may encounter
 `DuplicateError`.
 
+## Hybrid search and hard `must` filters
+
+`Transaction.search(table, spec)` runs hybrid scored search (retrievers +
+reciprocal-rank fusion + optional exact rerank). Column references are
+**names**:
+
+```python
+with db.begin() as tx:
+    hits = tx.search(
+        "docs",
+        {
+            "retrievers": [
+                {
+                    "kind": "ann",
+                    "column": "vec",
+                    "name": "ann",
+                    "weight": 1.0,
+                    "k": 64,
+                    "query": [1.0, 0.0, 0.0],
+                }
+            ],
+            "must": {"state": "active", "rank": {"gte": 10}},
+            "limit": 10,
+        },
+    )
+```
+
+`must` is a **hard** filter applied before retrieval. It accepts one filter
+object or a list of filter objects (ANDed), using the same grammar as
+`filter=`: `{"col": value}` plus `{"col": {"op": operand}}` for `eq`, `ne`,
+`gt`, `gte`, `lt`, `lte`, `like`, `contains`, `bytes_prefix`, `in`, `not_in`,
+`is_null`, `is_not_null`, and top-level `and` / `or` / `not`.
+
+The engine resolves `must` conditions to row-id sets, intersects them, and
+applies **no** residual re-check. Only index-served conditions are therefore
+accepted: `eq`, `in`, `gt` / `gte` / `lt` / `lte`, `bytes_prefix`, `contains`,
+`is_null`, `is_not_null` - each only when the column carries a primary key,
+bitmap, or FM index. Everything else (`or`, `not`, `ne`, `not_in`, `like`,
+subqueries, unindexed columns, malformed shapes) raises `ValidationError`
+instead of being dropped, because a silently widened filter would return rows
+the caller excluded.
+
 ## Running this example
 
 Save the file as `kit_demo.py` and run:

@@ -262,6 +262,41 @@ let query = Query::Select(Select {
 let matched: Vec<Row> = txn.select(&query)?;
 ```
 
+## Hybrid search and hard `must` filters
+
+`Transaction::search` takes a `SearchSpec` whose `must` field is a list of core
+`Condition`s with **resolved column ids**, so build it from a name-based `Expr`
+with the fail-closed translator:
+
+```rust
+use mongreldb_kit::pushdown::translate_hard_conditions;
+
+let txn = db.begin()?;
+let table = txn.table("docs")?;
+let must = translate_hard_conditions(
+    table,
+    &Expr::And(vec![
+        Expr::Eq(
+            Box::new(Expr::Column("state".into())),
+            Box::new(Expr::Literal(Literal::Text("active".into()))),
+        ),
+        Expr::Gte(
+            Box::new(Expr::Column("rank".into())),
+            Box::new(Expr::Literal(Literal::Int(10))),
+        ),
+    ]),
+)?;
+let hits = txn.search("docs", SearchSpec { must, ..Default::default() })?;
+```
+
+The engine resolves each `must` condition to a row-id set, intersects them, and
+applies **no** residual re-check, so `translate_hard_conditions` fails closed: it
+accepts conjunctions of `eq`, `in`, `gt`/`gte`/`lt`/`lte`, `bytes_prefix`,
+`contains`, `is_null`, `is_not_null` when an index serves them, and returns
+`KitError::Validation` for `or`, `not`, `ne`, `not_in`, `like`, subqueries, and
+unindexed columns rather than dropping them. `Transaction::table(name)` is the
+public schema accessor bindings use to resolve column names.
+
 ## Migrations
 
 ```rust

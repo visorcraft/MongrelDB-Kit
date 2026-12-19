@@ -35,6 +35,7 @@
 //! comparisons) are left as residual Rust evaluation — the caller falls back to
 //! a full scan for those branches.
 
+use crate::error::{KitError, Result};
 use mongreldb_core::query::Condition;
 use mongreldb_kit_core::query::{Expr, Literal};
 use mongreldb_kit_core::schema::{ColumnType, IndexKind as KitIndexKind, Table as KitTable};
@@ -70,6 +71,92 @@ pub fn translate_predicate(table: &KitTable, expr: &Expr) -> Option<PushdownPlan
         conditions,
         fully_translated: fully,
     })
+}
+
+/// Translate `expr` into hard-filter conditions for `SearchRequest::must`.
+///
+/// The engine resolves every `must` condition to a row-id set, intersects them,
+/// and applies **no** residual re-check — unlike the query path, which
+/// re-filters survivors in Rust. A dropped branch would therefore silently
+/// *widen* the filter, so this fails closed: every branch must translate to an
+/// engine condition, otherwise the caller gets a validation error instead of
+/// unfiltered rows.
+///
+/// Accepted: conjunctions (`and`) of `eq`, `in`, `gt`, `gte`, `lt`, `lte`,
+/// `bytes_prefix`, `contains`, `is_null`, `is_not_null` — each only when the
+/// column carries an index that serves it (primary key, bitmap, or FM).
+/// Rejected: `or`, `not`, `ne`, `not_in`, `like` (wildcards), subqueries,
+/// cross-column comparisons, and any operand the engine cannot index.
+pub fn translate_hard_conditions(table: &KitTable, expr: &Expr) -> Result<Vec<Condition>> {
+    let mut conditions = Vec::new();
+    collect_hard_conditions(table, expr, &mut conditions)?;
+    Ok(conditions)
+}
+
+fn collect_hard_conditions(table: &KitTable, expr: &Expr, out: &mut Vec<Condition>) -> Result<()> {
+    match expr {
+        Expr::And(parts) => {
+            for part in parts {
+                collect_hard_conditions(table, part, out)?;
+            }
+            Ok(())
+        }
+        Expr::Eq(a, b) => push_required(out, try_translate_eq(table, a, b), "eq", a),
+        Expr::Lt(a, b) => push_required(out, try_translate_cmp(table, a, b, CmpOp::Lt), "lt", a),
+        Expr::Lte(a, b) => {
+            push_required(out, try_translate_cmp(table, a, b, CmpOp::Lte), "lte", a)
+        }
+        Expr::Gt(a, b) => push_required(out, try_translate_cmp(table, a, b, CmpOp::Gt), "gt", a),
+        Expr::Gte(a, b) => {
+            push_required(out, try_translate_cmp(table, a, b, CmpOp::Gte), "gte", a)
+        }
+        Expr::In(a, list) => push_required(out, try_translate_in(table, a, list), "in", a),
+        Expr::BytesPrefix(a, prefix) => push_required(
+            out,
+            try_translate_bytes_prefix(table, a, prefix),
+            "bytes_prefix",
+            a,
+        ),
+        Expr::Contains(a, needle) => {
+            push_required(out, try_translate_contains(table, a, needle), "contains", a)
+        }
+        Expr::IsNull(a) => push_required(out, try_translate_null(table, a, true), "is_null", a),
+        Expr::IsNotNull(a) => {
+            push_required(out, try_translate_null(table, a, false), "is_not_null", a)
+        }
+        Expr::Like(a, _) => Err(KitError::Validation(format!(
+            "search must filter does not support `like` on {}: wildcard patterns need a residual re-check the search path cannot perform",
+            describe_operand(a)
+        ))),
+        other => Err(KitError::Validation(format!(
+            "search must filter does not support {other:?}: only index-served conjunctions (eq, in, gt, gte, lt, lte, bytes_prefix, contains, is_null, is_not_null, and) are allowed"
+        ))),
+    }
+}
+
+fn push_required(
+    out: &mut Vec<Condition>,
+    condition: Option<Condition>,
+    op: &str,
+    operand: &Expr,
+) -> Result<()> {
+    match condition {
+        Some(condition) => {
+            out.push(condition);
+            Ok(())
+        }
+        None => Err(KitError::Validation(format!(
+            "search must filter cannot translate `{op}` on {}: the column needs an index that serves it (primary key, bitmap, or FM index) and a literal operand",
+            describe_operand(operand)
+        ))),
+    }
+}
+
+fn describe_operand(expr: &Expr) -> String {
+    match expr {
+        Expr::Column(name) => format!("column \"{name}\""),
+        other => format!("{other:?}"),
+    }
 }
 
 /// Recursively collect translatable conditions from `expr`. Returns `true` if
@@ -662,5 +749,144 @@ mod tests {
         let conds = pk_conditions(&t, &pk_map).expect("should build");
         assert_eq!(conds.len(), 1);
         assert!(matches!(conds[0], Condition::Pk(_)));
+    }
+
+    fn fm_table() -> KitTable {
+        let mut t = sample_table();
+        t.indexes.push(Index {
+            name: "idx_email_fm".into(),
+            columns: vec!["email".into()],
+            unique: false,
+            kind: KitIndexKind::Fm,
+            ann_quantization: Default::default(),
+            ..Default::default()
+        });
+        t
+    }
+
+    #[test]
+    fn hard_conditions_translate_exact_conjunction() {
+        let t = sample_table();
+        let expr = Expr::And(vec![
+            Expr::Eq(
+                Box::new(Expr::Column("id".into())),
+                Box::new(Expr::Literal(Literal::Int(42))),
+            ),
+            Expr::Eq(
+                Box::new(Expr::Column("email".into())),
+                Box::new(Expr::Literal(Literal::Text("a@b.com".into()))),
+            ),
+            Expr::Gte(
+                Box::new(Expr::Column("age".into())),
+                Box::new(Expr::Literal(Literal::Int(18))),
+            ),
+            Expr::In(
+                Box::new(Expr::Column("email".into())),
+                vec![Literal::Text("a@b.com".into())],
+            ),
+        ]);
+        let conds = translate_hard_conditions(&t, &expr).expect("exact conjunction translates");
+        assert_eq!(conds.len(), 4);
+        assert!(matches!(conds[0], Condition::Pk(_)));
+        assert!(matches!(conds[1], Condition::BitmapEq { column_id: 2, .. }));
+        assert!(matches!(
+            conds[2],
+            Condition::Range {
+                column_id: 3,
+                lo: 18,
+                ..
+            }
+        ));
+        assert!(matches!(conds[3], Condition::BitmapIn { column_id: 2, .. }));
+    }
+
+    #[test]
+    fn hard_conditions_allow_contains_and_null_tests() {
+        let t = fm_table();
+        let contains = Expr::Contains(Box::new(Expr::Column("email".into())), "b.com".into());
+        let conds = translate_hard_conditions(&t, &contains).expect("fm contains translates");
+        assert!(matches!(
+            conds[0],
+            Condition::FmContains { column_id: 2, .. }
+        ));
+
+        let is_null = Expr::IsNull(Box::new(Expr::Column("age".into())));
+        let conds = translate_hard_conditions(&t, &is_null).expect("null test translates");
+        assert!(matches!(conds[0], Condition::IsNull { column_id: 3 }));
+
+        let is_not_null = Expr::IsNotNull(Box::new(Expr::Column("score".into())));
+        let conds = translate_hard_conditions(&t, &is_not_null).expect("not-null test translates");
+        assert!(matches!(conds[0], Condition::IsNotNull { column_id: 4 }));
+    }
+
+    #[test]
+    fn hard_conditions_reject_contains_without_fm_index() {
+        let t = sample_table();
+        let expr = Expr::Contains(Box::new(Expr::Column("email".into())), "b.com".into());
+        assert!(translate_hard_conditions(&t, &expr).is_err());
+    }
+
+    #[test]
+    fn hard_conditions_reject_unindexed_eq() {
+        let t = sample_table();
+        let expr = Expr::Eq(
+            Box::new(Expr::Column("age".into())),
+            Box::new(Expr::Literal(Literal::Int(30))),
+        );
+        assert!(translate_hard_conditions(&t, &expr).is_err());
+    }
+
+    #[test]
+    fn hard_conditions_reject_non_conjunctive_and_residual_shapes() {
+        let t = fm_table();
+        let eq = || {
+            Expr::Eq(
+                Box::new(Expr::Column("email".into())),
+                Box::new(Expr::Literal(Literal::Text("a@b.com".into()))),
+            )
+        };
+        let cases = vec![
+            Expr::Or(vec![eq(), eq()]),
+            Expr::Not(Box::new(eq())),
+            Expr::Ne(
+                Box::new(Expr::Column("email".into())),
+                Box::new(Expr::Literal(Literal::Text("a@b.com".into()))),
+            ),
+            Expr::NotIn(
+                Box::new(Expr::Column("email".into())),
+                vec![Literal::Text("a@b.com".into())],
+            ),
+            Expr::Like(Box::new(Expr::Column("email".into())), "%b.com%".into()),
+            Expr::Literal(Literal::Bool(true)),
+        ];
+        for expr in cases {
+            assert!(
+                translate_hard_conditions(&t, &expr).is_err(),
+                "must reject {expr:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hard_conditions_reject_partially_translatable_conjunction() {
+        let t = sample_table();
+        let expr = Expr::And(vec![
+            Expr::Eq(
+                Box::new(Expr::Column("email".into())),
+                Box::new(Expr::Literal(Literal::Text("a@b.com".into()))),
+            ),
+            Expr::Eq(
+                Box::new(Expr::Column("age".into())),
+                Box::new(Expr::Literal(Literal::Int(30))),
+            ),
+        ]);
+        assert!(translate_hard_conditions(&t, &expr).is_err());
+    }
+
+    #[test]
+    fn hard_conditions_accept_empty_conjunction() {
+        let t = sample_table();
+        let conds = translate_hard_conditions(&t, &Expr::And(vec![])).expect("empty and");
+        assert!(conds.is_empty());
     }
 }

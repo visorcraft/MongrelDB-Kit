@@ -1344,6 +1344,237 @@ pub fn run_ann() -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
+// Search `must` hard-filter conformance (name-based filters, fail closed)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, serde::Deserialize)]
+struct SearchMustRetriever {
+    kind: String,
+    column: String,
+    name: String,
+    weight: f64,
+    k: usize,
+    query: Vec<f32>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct SearchMustScenario {
+    name: String,
+    #[serde(default)]
+    must: Option<Value>,
+    #[serde(default)]
+    expect_ids: Vec<i64>,
+    #[serde(default)]
+    expect_error: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct SearchMustFixture {
+    schema: Schema,
+    rows: Vec<Map<String, Value>>,
+    retriever: SearchMustRetriever,
+    limit: usize,
+    scenarios: Vec<SearchMustScenario>,
+}
+
+fn as_str_operand(val: &Value) -> Result<String, String> {
+    val.as_str()
+        .map(str::to_string)
+        .ok_or_else(|| "operand must be a string".to_string())
+}
+
+fn literal_list(val: &Value) -> Result<Vec<Literal>, String> {
+    match val {
+        Value::Array(items) => Ok(items.iter().map(value_to_literal).collect()),
+        _ => Err("in/not_in expects an array".to_string()),
+    }
+}
+
+fn must_filter_node(val: &Value) -> Result<Expr, String> {
+    match val {
+        Value::Object(map) => must_filter_to_expr(map),
+        _ => Err("filter must be a JSON object".to_string()),
+    }
+}
+
+fn must_filter_array(val: &Value) -> Result<Vec<Expr>, String> {
+    match val {
+        Value::Array(items) => items.iter().map(must_filter_node).collect(),
+        _ => Err("and/or expects an array of filters".to_string()),
+    }
+}
+
+/// Mirror of the Python binding's `parse_filter` grammar (minus subqueries) so
+/// both runners hand the same `Expr` to the shared hard-filter translator.
+fn must_filter_to_expr(map: &Map<String, Value>) -> Result<Expr, String> {
+    let mut parts = Vec::new();
+    for (key, val) in map {
+        let expr = match key.as_str() {
+            "and" => Expr::And(must_filter_array(val)?),
+            "or" => Expr::Or(must_filter_array(val)?),
+            "not" => Expr::Not(Box::new(must_filter_node(val)?)),
+            column => {
+                let col_expr = Expr::Column(column.to_string());
+                match val {
+                    Value::Object(op_map) if op_map.len() == 1 => {
+                        let (op, operand) = op_map.iter().next().unwrap();
+                        let lit = || Expr::Literal(value_to_literal(operand));
+                        match op.as_str() {
+                            "eq" => Expr::Eq(Box::new(col_expr), Box::new(lit())),
+                            "ne" => Expr::Ne(Box::new(col_expr), Box::new(lit())),
+                            "gt" => Expr::Gt(Box::new(col_expr), Box::new(lit())),
+                            "gte" => Expr::Gte(Box::new(col_expr), Box::new(lit())),
+                            "lt" => Expr::Lt(Box::new(col_expr), Box::new(lit())),
+                            "lte" => Expr::Lte(Box::new(col_expr), Box::new(lit())),
+                            "like" => Expr::Like(Box::new(col_expr), as_str_operand(operand)?),
+                            "contains" => {
+                                Expr::Contains(Box::new(col_expr), as_str_operand(operand)?)
+                            }
+                            "bytes_prefix" => {
+                                Expr::BytesPrefix(Box::new(col_expr), as_str_operand(operand)?)
+                            }
+                            "in" => Expr::In(Box::new(col_expr), literal_list(operand)?),
+                            "not_in" => Expr::NotIn(Box::new(col_expr), literal_list(operand)?),
+                            "is_null" => Expr::IsNull(Box::new(col_expr)),
+                            "is_not_null" => Expr::IsNotNull(Box::new(col_expr)),
+                            other => return Err(format!("unknown operator {other}")),
+                        }
+                    }
+                    _ => Expr::Eq(
+                        Box::new(col_expr),
+                        Box::new(Expr::Literal(value_to_literal(val))),
+                    ),
+                }
+            }
+        };
+        parts.push(expr);
+    }
+    Ok(match parts.len() {
+        0 => Expr::Literal(Literal::Bool(true)),
+        1 => parts.into_iter().next().unwrap(),
+        _ => Expr::And(parts),
+    })
+}
+
+pub fn run_search_must() -> Result<(), String> {
+    let fixtures = fixtures_dir();
+    let fixture: SearchMustFixture = load_json(&fixtures.join("search_must.json"))?;
+
+    let table_name = fixture
+        .schema
+        .tables
+        .first()
+        .ok_or("search_must fixture has no table")?
+        .name
+        .clone();
+
+    if fixture.retriever.kind != "ann" {
+        return Err(format!(
+            "unsupported retriever kind {}",
+            fixture.retriever.kind
+        ));
+    }
+
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let db = Database::create(tmp.path(), fixture.schema).map_err(|e| e.to_string())?;
+    for row in &fixture.rows {
+        let mut txn = db.begin().map_err(|e| e.to_string())?;
+        txn.insert(&table_name, row.clone())
+            .map_err(|e| e.to_string())?;
+        txn.commit().map_err(|e| e.to_string())?;
+    }
+
+    for scenario in &fixture.scenarios {
+        let txn = db.begin().map_err(|e| e.to_string())?;
+
+        let outcome: Result<Vec<i64>, KitError> = (|| {
+            let must = match &scenario.must {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Object(map)) => {
+                    let expr = must_filter_to_expr(map).map_err(KitError::Validation)?;
+                    let table = txn.table(&table_name)?;
+                    mongreldb_kit::pushdown::translate_hard_conditions(table, &expr)?
+                }
+                Some(Value::Array(items)) => {
+                    let mut must = Vec::new();
+                    for item in items {
+                        let map = item.as_object().ok_or_else(|| {
+                            KitError::Validation(
+                                "search must entries must be filter objects".into(),
+                            )
+                        })?;
+                        let expr = must_filter_to_expr(map).map_err(KitError::Validation)?;
+                        let table = txn.table(&table_name)?;
+                        must.extend(mongreldb_kit::pushdown::translate_hard_conditions(
+                            table, &expr,
+                        )?);
+                    }
+                    must
+                }
+                Some(_) => {
+                    return Err(KitError::Validation(
+                        "search must must be a filter object or an array of filter objects".into(),
+                    ))
+                }
+            };
+
+            let spec = mongreldb_kit::SearchSpec {
+                must,
+                retrievers: vec![mongreldb_kit::SearchRetriever::Ann {
+                    column: fixture.retriever.column.clone(),
+                    name: fixture.retriever.name.clone(),
+                    weight: fixture.retriever.weight,
+                    k: fixture.retriever.k,
+                    query: fixture.retriever.query.clone(),
+                }],
+                fusion_constant: 60,
+                rerank: None,
+                limit: fixture.limit,
+                projection: None,
+            };
+            let hits = txn.search(&table_name, spec)?;
+            Ok(hits
+                .iter()
+                .filter_map(|hit| hit.values.get("id").and_then(Value::as_i64))
+                .collect())
+        })();
+
+        match (&scenario.expect_error, outcome) {
+            (Some(expected), Err(err)) => {
+                let actual = error_code(&err);
+                if &actual != expected {
+                    return Err(format!(
+                        "{}: error {} != expected {}",
+                        scenario.name, actual, expected
+                    ));
+                }
+            }
+            (Some(expected), Ok(ids)) => {
+                return Err(format!(
+                    "{}: expected error {} but got ids {:?}",
+                    scenario.name, expected, ids
+                ));
+            }
+            (None, Err(err)) => {
+                return Err(format!("{}: unexpected error {err}", scenario.name));
+            }
+            (None, Ok(mut ids)) => {
+                ids.sort_unstable();
+                let mut expect = scenario.expect_ids.clone();
+                expect.sort_unstable();
+                if ids != expect {
+                    return Err(format!(
+                        "{}: search ids {:?} != expected {:?}",
+                        scenario.name, ids, expect
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Sparse (SPLADE) conformance (sparse_match top-k over a Sparse column)
 // ---------------------------------------------------------------------------
 

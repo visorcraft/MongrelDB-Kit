@@ -424,11 +424,14 @@ fn py_json_err(e: serde_json::Error) -> PyErr {
     map_err(KitError::from(e))
 }
 
-fn parse_search_spec(v: &serde_json::Value) -> Result<mongreldb_kit::SearchSpec, String> {
+fn parse_search_spec(
+    v: &serde_json::Value,
+    table: &KitTable,
+) -> PyResult<mongreldb_kit::SearchSpec> {
     use mongreldb_kit::{SearchMetric, SearchRerank, SearchRetriever, SearchSpec};
     let obj = v
         .as_object()
-        .ok_or_else(|| "search spec must be a JSON object".to_string())?;
+        .ok_or_else(|| PyRuntimeError::new_err("search spec must be a JSON object"))?;
     let limit = obj.get("limit").and_then(|x| x.as_u64()).unwrap_or(10) as usize;
     let fusion_constant = obj
         .get("fusion_constant")
@@ -441,24 +444,44 @@ fn parse_search_spec(v: &serde_json::Value) -> Result<mongreldb_kit::SearchSpec,
                 .collect::<Vec<_>>()
         })
     });
-    let must = Vec::new(); // hard conditions: use dedicated condition builders later
+    // Hard filters. Accepted shapes: one filter object, or an array of filter
+    // objects (each ANDed). Anything else fails closed — a dropped `must` would
+    // silently widen the search instead of filtering it.
+    let mut must = Vec::new();
+    match obj.get("must") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(map)) => must.extend(must_conditions(table, map)?),
+        Some(Value::Array(items)) => {
+            for item in items {
+                let map = item.as_object().ok_or_else(|| {
+                    ValidationError::new_err("search must entries must be filter objects")
+                })?;
+                must.extend(must_conditions(table, map)?);
+            }
+        }
+        Some(_) => {
+            return Err(ValidationError::new_err(
+                "search must must be a filter object or an array of filter objects",
+            ));
+        }
+    }
     let retrievers_v = obj
         .get("retrievers")
         .and_then(|x| x.as_array())
-        .ok_or_else(|| "search spec requires retrievers[]".to_string())?;
+        .ok_or_else(|| PyRuntimeError::new_err("search spec requires retrievers[]"))?;
     let mut retrievers = Vec::new();
     for r in retrievers_v {
         let r = r
             .as_object()
-            .ok_or_else(|| "retriever must be an object".to_string())?;
+            .ok_or_else(|| PyRuntimeError::new_err("retriever must be an object"))?;
         let kind = r
             .get("kind")
             .and_then(|x| x.as_str())
-            .ok_or_else(|| "retriever.kind required".to_string())?;
+            .ok_or_else(|| PyRuntimeError::new_err("retriever.kind required"))?;
         let column = r
             .get("column")
             .and_then(|x| x.as_str())
-            .ok_or_else(|| "retriever.column required".to_string())?
+            .ok_or_else(|| PyRuntimeError::new_err("retriever.column required"))?
             .to_string();
         let name = r
             .get("name")
@@ -472,7 +495,7 @@ fn parse_search_spec(v: &serde_json::Value) -> Result<mongreldb_kit::SearchSpec,
                 let query = r
                     .get("query")
                     .and_then(|x| x.as_array())
-                    .ok_or_else(|| "ann.query required".to_string())?
+                    .ok_or_else(|| PyRuntimeError::new_err("ann.query required"))?
                     .iter()
                     .filter_map(|x| x.as_f64().map(|f| f as f32))
                     .collect();
@@ -488,7 +511,7 @@ fn parse_search_spec(v: &serde_json::Value) -> Result<mongreldb_kit::SearchSpec,
                 let query = r
                     .get("query")
                     .and_then(|x| x.as_array())
-                    .ok_or_else(|| "sparse.query required".to_string())?
+                    .ok_or_else(|| PyRuntimeError::new_err("sparse.query required"))?
                     .iter()
                     .filter_map(|pair| {
                         let arr = pair.as_array()?;
@@ -507,7 +530,7 @@ fn parse_search_spec(v: &serde_json::Value) -> Result<mongreldb_kit::SearchSpec,
                 let members = r
                     .get("members")
                     .and_then(|x| x.as_array())
-                    .ok_or_else(|| "minhash.members required".to_string())?
+                    .ok_or_else(|| PyRuntimeError::new_err("minhash.members required"))?
                     .iter()
                     .filter_map(|x| x.as_str().map(|s| s.to_string()))
                     .collect();
@@ -519,23 +542,27 @@ fn parse_search_spec(v: &serde_json::Value) -> Result<mongreldb_kit::SearchSpec,
                     members,
                 }
             }
-            other => return Err(format!("unknown retriever kind {other}")),
+            other => {
+                return Err(PyRuntimeError::new_err(format!(
+                    "unknown retriever kind {other}"
+                )))
+            }
         };
         retrievers.push(ret);
     }
     let rerank = if let Some(rr) = obj.get("rerank") {
         let rr = rr
             .as_object()
-            .ok_or_else(|| "rerank must be an object".to_string())?;
+            .ok_or_else(|| PyRuntimeError::new_err("rerank must be an object"))?;
         let embedding_column = rr
             .get("embedding_column")
             .and_then(|x| x.as_str())
-            .ok_or_else(|| "rerank.embedding_column required".to_string())?
+            .ok_or_else(|| PyRuntimeError::new_err("rerank.embedding_column required"))?
             .to_string();
         let query = rr
             .get("query")
             .and_then(|x| x.as_array())
-            .ok_or_else(|| "rerank.query required".to_string())?
+            .ok_or_else(|| PyRuntimeError::new_err("rerank.query required"))?
             .iter()
             .filter_map(|x| x.as_f64().map(|f| f as f32))
             .collect();
@@ -547,7 +574,7 @@ fn parse_search_spec(v: &serde_json::Value) -> Result<mongreldb_kit::SearchSpec,
             "cosine" => SearchMetric::Cosine,
             "dot_product" | "dot" => SearchMetric::DotProduct,
             "euclidean" | "l2" => SearchMetric::Euclidean,
-            other => return Err(format!("unknown metric {other}")),
+            other => return Err(PyRuntimeError::new_err(format!("unknown metric {other}"))),
         };
         let candidate_limit = rr
             .get("candidate_limit")
@@ -572,6 +599,19 @@ fn parse_search_spec(v: &serde_json::Value) -> Result<mongreldb_kit::SearchSpec,
         limit,
         projection,
     })
+}
+
+/// Translate one friendly filter object into hard search conditions.
+///
+/// Fails closed: the engine ANDs `must` conditions with no residual re-check,
+/// so a filter that cannot be served exactly by an index is rejected rather
+/// than silently dropped.
+fn must_conditions(
+    table: &KitTable,
+    map: &Map<String, Value>,
+) -> PyResult<Vec<mongreldb_kit::Condition>> {
+    let expr = parse_filter(map).map_err(map_err)?;
+    mongreldb_kit::pushdown::translate_hard_conditions(table, &expr).map_err(map_err)
 }
 
 fn set_code(m: &Bound<'_, PyModule>, name: &str, code: &str) -> PyResult<()> {
@@ -2321,13 +2361,24 @@ impl PyTransaction {
     /// `retrievers` (required), `must`, `fusion_constant`, `rerank`, `limit`,
     /// `projection` (column names). Returns hit objects as JSON strings with
     /// scores + row values.
+    ///
+    /// `must` is a **name-based** hard filter: either one filter object
+    /// (`{"state": "active", "repo_id": 1}`) or an array of filter objects,
+    /// each using the same grammar as `filter=` elsewhere (per-column
+    /// `{"col": {"op": value}}`, plus `and`). Every condition must be
+    /// index-served (`eq`, `in`, `gt`/`gte`/`lt`/`lte`, `bytes_prefix`,
+    /// `contains`, `is_null`, `is_not_null`); `or`, `not`, `ne`, `not_in`,
+    /// `like`, subqueries, and unindexed columns raise `ValidationError`
+    /// instead of being dropped — the engine applies no residual re-check, so
+    /// a silently widened filter would return rows the caller excluded.
     fn search(&self, table: &str, spec_json: &str) -> PyResult<Vec<String>> {
         let txn = self
             .txn
             .as_ref()
             .ok_or_else(|| PyRuntimeError::new_err("transaction already closed"))?;
         let v: serde_json::Value = serde_json::from_str(spec_json).map_err(py_json_err)?;
-        let spec = parse_search_spec(&v).map_err(PyRuntimeError::new_err)?;
+        let kit_table = txn.table(table).map_err(map_err)?;
+        let spec = parse_search_spec(&v, kit_table)?;
         let hits = txn.search(table, spec).map_err(map_err)?;
         hits.iter()
             .map(|hit| {

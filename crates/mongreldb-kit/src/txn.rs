@@ -1248,6 +1248,15 @@ impl<'a> Transaction<'a> {
             .ok_or_else(|| KitError::Integrity(format!("table {name} not found")))
     }
 
+    /// Look up a table definition by name.
+    ///
+    /// Public mirror of [`crate::db::Database::table`] for bindings that must
+    /// resolve column **names** before calling into the kit (e.g. building
+    /// search `must` hard filters).
+    pub fn table(&self, name: &str) -> Result<&KitTable> {
+        self.require_table(name)
+    }
+
     /// All rows of `table` visible to this transaction (staged writes included).
     pub fn all_rows(&self, table: &str) -> Result<Vec<Row>> {
         self.snapshot_rows(table)

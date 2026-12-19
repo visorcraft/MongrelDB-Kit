@@ -18,6 +18,9 @@ All fixtures live under `fixtures/` and are consumed by every runner:
 - `deletes.json` - delete scenarios for cascade, set-null, and restrict.
 - `queries.json` - filter, order, limit, offset, column projection, and count
   cases.
+- `search_must.json` - hybrid `search()` hard `must` filters: name-based filter
+  shapes that must be applied exactly, plus shapes that must be rejected
+  (`expect_error`).
 - `expected/` - expected result for every named scenario.
 
 ## Runners
@@ -64,3 +67,6 @@ cd ../../tests/conformance/python
   nullable columns so the logical behavior matches the Rust/Python results.
 - The Rust runner commits each mutating scenario before verifying state,
   matching the transactional isolation of the other runners.
+- `search_must.json` is exercised by the Rust and Python runners only: the
+  embedded TypeScript kit has no `search()` surface, so it does not
+  participate in that fixture.

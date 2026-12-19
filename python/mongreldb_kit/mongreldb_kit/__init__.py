@@ -972,6 +972,25 @@ class Transaction:
         rows = self._handle.ann_search(table, column, [float(x) for x in query], k)
         return [json.loads(r) for r in rows]
 
+    def search(self, table: str, spec: Any) -> list[dict[str, Any]]:
+        """Hybrid scored search (retrievers + fusion + optional rerank).
+
+        ``spec`` is a dict (or JSON string) with ``retrievers`` (required),
+        ``must``, ``fusion_constant``, ``rerank``, ``limit``, and
+        ``projection``. Column references are **names**.
+
+        ``must`` is a hard filter: either one filter object
+        (``{"state": "active"}``) or a list of filter objects, using the same
+        grammar as ``filter=``. Every condition must be index-served
+        (``eq``, ``in``, ``gt``/``gte``/``lt``/``lte``, ``bytes_prefix``,
+        ``contains``, ``is_null``, ``is_not_null``); shapes the engine cannot
+        apply exactly (``or``, ``not``, ``ne``, ``not_in``, ``like``,
+        subqueries, unindexed columns) raise ``ValidationError`` instead of
+        being silently dropped.
+        """
+        rows = self._handle.search(table, _to_json(spec))
+        return [json.loads(r) for r in rows]
+
     def retrieve_text(
         self,
         table: str,
