@@ -229,6 +229,38 @@ fn must_filters_are_exact() {
 }
 
 #[test]
+fn must_rejects_unsatisfiable_sentinel_bounds() {
+    let db = Database::create(&temp_dir(), schema()).unwrap();
+    seed(&db);
+    let txn = db.begin().unwrap();
+    let table = txn.table("docs").unwrap();
+
+    // `rank > i64::MAX` matches nothing; an inclusive range clamped to the
+    // sentinel would wrongly return the sentinel row instead.
+    let gt_max = Expr::Gt(
+        Box::new(Expr::Column("rank".into())),
+        Box::new(Expr::Literal(Literal::Int(i64::MAX))),
+    );
+    let err = translate_hard_conditions(table, &gt_max)
+        .expect_err("unsatisfiable bound must fail closed")
+        .to_string();
+    assert!(err.contains("no i64 value satisfies"), "{err}");
+
+    let lt_min = Expr::Lt(
+        Box::new(Expr::Column("rank".into())),
+        Box::new(Expr::Literal(Literal::Int(i64::MIN))),
+    );
+    assert!(translate_hard_conditions(table, &lt_min).is_err());
+
+    // The satisfiable sentinel bounds still translate.
+    let gte_max = Expr::Gte(
+        Box::new(Expr::Column("rank".into())),
+        Box::new(Expr::Literal(Literal::Int(i64::MAX))),
+    );
+    assert_eq!(translate_hard_conditions(table, &gte_max).unwrap().len(), 1);
+}
+
+#[test]
 fn must_filters_stay_exact_after_updates_and_deletes() {
     let db = Database::create(&temp_dir(), schema()).unwrap();
     seed(&db);

@@ -121,3 +121,31 @@ def test_search_must_rejects_filters_the_engine_cannot_apply_exactly(db, must):
 def test_search_must_rejects_malformed_shapes(db, must):
     with pytest.raises(ValidationError):
         search_ids(db, must)
+
+
+def test_search_must_sentinel_bounds(db):
+    """An inclusive range cannot express "matches nothing".
+
+    ``rank > i64::MAX`` and ``rank < i64::MIN`` must be rejected instead of
+    clamping into an inclusive match on the sentinel value.
+    """
+    txn = db.begin()
+    txn.insert(
+        "docs",
+        {
+            "id": 5,
+            "title": "omega",
+            "state": "archived",
+            "rank": 2**63 - 1,
+            "vec": [0.5, 0.5, 0.0],
+        },
+    )
+    txn.commit()
+
+    assert search_ids(db, {"rank": {"gte": 2**63 - 1}}) == [5]
+    assert search_ids(db, {"rank": {"gt": 2**63 - 2}}) == [5]
+
+    with pytest.raises(ValidationError):
+        search_ids(db, {"rank": {"gt": 2**63 - 1}})
+    with pytest.raises(ValidationError):
+        search_ids(db, {"rank": {"lt": -(2**63)}})

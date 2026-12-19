@@ -297,6 +297,12 @@ accepts conjunctions of `eq`, `in`, `gt`/`gte`/`lt`/`lte`, `bytes_prefix`,
 unindexed columns rather than dropping them. `Transaction::table(name)` is the
 public schema accessor bindings use to resolve column names.
 
+`Condition::Range` is inclusive, so strict bounds are encoded as `v ± 1`.
+`col > i64::MAX` and `col < i64::MIN` match nothing and cannot be expressed
+that way, so they are not pushed down: the query path keeps a Rust residual
+and `translate_hard_conditions` fails closed. `gte` / `lte` against the
+sentinels translate exactly.
+
 ## Migrations
 
 ```rust

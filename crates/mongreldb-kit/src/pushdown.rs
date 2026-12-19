@@ -86,7 +86,8 @@ pub fn translate_predicate(table: &KitTable, expr: &Expr) -> Option<PushdownPlan
 /// `bytes_prefix`, `contains`, `is_null`, `is_not_null` — each only when the
 /// column carries an index that serves it (primary key, bitmap, or FM).
 /// Rejected: `or`, `not`, `ne`, `not_in`, `like` (wildcards), subqueries,
-/// cross-column comparisons, and any operand the engine cannot index.
+/// cross-column comparisons, any operand the engine cannot index, and bounds
+/// that no `i64` value can satisfy (`col > i64::MAX`, `col < i64::MIN`).
 pub fn translate_hard_conditions(table: &KitTable, expr: &Expr) -> Result<Vec<Condition>> {
     let mut conditions = Vec::new();
     collect_hard_conditions(table, expr, &mut conditions)?;
@@ -102,14 +103,10 @@ fn collect_hard_conditions(table: &KitTable, expr: &Expr, out: &mut Vec<Conditio
             Ok(())
         }
         Expr::Eq(a, b) => push_required(out, try_translate_eq(table, a, b), "eq", a),
-        Expr::Lt(a, b) => push_required(out, try_translate_cmp(table, a, b, CmpOp::Lt), "lt", a),
-        Expr::Lte(a, b) => {
-            push_required(out, try_translate_cmp(table, a, b, CmpOp::Lte), "lte", a)
-        }
-        Expr::Gt(a, b) => push_required(out, try_translate_cmp(table, a, b, CmpOp::Gt), "gt", a),
-        Expr::Gte(a, b) => {
-            push_required(out, try_translate_cmp(table, a, b, CmpOp::Gte), "gte", a)
-        }
+        Expr::Lt(a, b) => push_required_cmp(table, out, a, b, CmpOp::Lt),
+        Expr::Lte(a, b) => push_required_cmp(table, out, a, b, CmpOp::Lte),
+        Expr::Gt(a, b) => push_required_cmp(table, out, a, b, CmpOp::Gt),
+        Expr::Gte(a, b) => push_required_cmp(table, out, a, b, CmpOp::Gte),
         Expr::In(a, list) => push_required(out, try_translate_in(table, a, list), "in", a),
         Expr::BytesPrefix(a, prefix) => push_required(
             out,
@@ -150,6 +147,49 @@ fn push_required(
             describe_operand(operand)
         ))),
     }
+}
+
+fn push_required_cmp(
+    table: &KitTable,
+    out: &mut Vec<Condition>,
+    a: &Expr,
+    b: &Expr,
+    op: CmpOp,
+) -> Result<()> {
+    if let Some(reason) = unsatisfiable_int_bound(table, a, b, op) {
+        return Err(KitError::Validation(format!(
+            "search must filter cannot express this bound: {reason}"
+        )));
+    }
+    let name = match op {
+        CmpOp::Lt => "lt",
+        CmpOp::Lte => "lte",
+        CmpOp::Gt => "gt",
+        CmpOp::Gte => "gte",
+    };
+    push_required(out, try_translate_cmp(table, a, b, op), name, a)
+}
+
+/// Why a strict int comparison can never match, when it is one.
+///
+/// `Condition::Range` is inclusive and has no "matches nothing" form, so
+/// `col > i64::MAX` and `col < i64::MIN` must not be pushed down: clamping the
+/// ±1 step would silently turn them into an inclusive match on the sentinel.
+fn unsatisfiable_int_bound(table: &KitTable, a: &Expr, b: &Expr, op: CmpOp) -> Option<String> {
+    let (col_name, lit) = extract_column_literal(a, b)?;
+    let col = table.column(col_name)?;
+    if !is_int_type(col.storage_type) {
+        return None;
+    }
+    let v = literal_to_i64(lit)?;
+    let op_name = match op {
+        CmpOp::Lt if v == i64::MIN => "lt",
+        CmpOp::Gt if v == i64::MAX => "gt",
+        _ => return None,
+    };
+    Some(format!(
+        "no i64 value satisfies `{op_name}` {v} on column \"{col_name}\", and an inclusive range cannot express an empty match"
+    ))
 }
 
 fn describe_operand(expr: &Expr) -> String {
@@ -289,7 +329,16 @@ fn try_translate_eq(table: &KitTable, a: &Expr, b: &Expr) -> Option<Condition> {
 }
 
 /// Translate `Lt/Lte/Gt/Gte(Column, Literal)` into `Range` (int) or `RangeF64`.
+///
+/// `Condition::Range` is **inclusive**, so strict bounds are encoded as `v ± 1`.
+/// At the `i64` sentinels that step is impossible (`col > i64::MAX` and
+/// `col < i64::MIN` match nothing), so those bounds return `None` instead of
+/// clamping: the query path keeps a Rust residual, the hard-filter path fails
+/// closed.
 fn try_translate_cmp(table: &KitTable, a: &Expr, b: &Expr, op: CmpOp) -> Option<Condition> {
+    if unsatisfiable_int_bound(table, a, b, op).is_some() {
+        return None;
+    }
     let (col_name, lit) = extract_column_literal(a, b)?;
     let col = table.column(col_name)?;
     let col_id = col.id as u16;
@@ -297,10 +346,12 @@ fn try_translate_cmp(table: &KitTable, a: &Expr, b: &Expr, op: CmpOp) -> Option<
 
     if is_int_type(ty) {
         let v = literal_to_i64(lit)?;
+        // Safe: the unsatisfiable sentinel bounds were rejected above, so
+        // `v > i64::MIN` for `lt` and `v < i64::MAX` for `gt`.
         let (lo, hi) = match op {
-            CmpOp::Lt => (i64::MIN, v.saturating_sub(1)),
+            CmpOp::Lt => (i64::MIN, v - 1),
             CmpOp::Lte => (i64::MIN, v),
-            CmpOp::Gt => (v.saturating_add(1), i64::MAX),
+            CmpOp::Gt => (v + 1, i64::MAX),
             CmpOp::Gte => (v, i64::MAX),
         };
         Some(Condition::Range {
@@ -881,6 +932,80 @@ mod tests {
             ),
         ]);
         assert!(translate_hard_conditions(&t, &expr).is_err());
+    }
+
+    #[test]
+    fn cmp_rejects_unsatisfiable_sentinel_bounds() {
+        let t = sample_table();
+        let col = || Expr::Column("age".into());
+        let gt_max = Expr::Gt(
+            Box::new(col()),
+            Box::new(Expr::Literal(Literal::Int(i64::MAX))),
+        );
+        let lt_min = Expr::Lt(
+            Box::new(col()),
+            Box::new(Expr::Literal(Literal::Int(i64::MIN))),
+        );
+
+        // Clamping would turn these into an inclusive match on the sentinel.
+        assert!(translate_predicate(&t, &gt_max).is_none());
+        assert!(translate_predicate(&t, &lt_min).is_none());
+
+        let err = translate_hard_conditions(&t, &gt_max)
+            .expect_err("unsatisfiable bound must fail closed")
+            .to_string();
+        assert!(err.contains("no i64 value satisfies"), "{err}");
+        assert!(translate_hard_conditions(&t, &lt_min).is_err());
+    }
+
+    #[test]
+    fn cmp_keeps_satisfiable_sentinel_bounds_exact() {
+        let t = sample_table();
+        let col = || Expr::Column("age".into());
+        let cases = [
+            (
+                Expr::Gte(
+                    Box::new(col()),
+                    Box::new(Expr::Literal(Literal::Int(i64::MAX))),
+                ),
+                i64::MAX,
+                i64::MAX,
+            ),
+            (
+                Expr::Lte(
+                    Box::new(col()),
+                    Box::new(Expr::Literal(Literal::Int(i64::MIN))),
+                ),
+                i64::MIN,
+                i64::MIN,
+            ),
+            (
+                Expr::Gt(
+                    Box::new(col()),
+                    Box::new(Expr::Literal(Literal::Int(i64::MAX - 1))),
+                ),
+                i64::MAX,
+                i64::MAX,
+            ),
+            (
+                Expr::Lt(
+                    Box::new(col()),
+                    Box::new(Expr::Literal(Literal::Int(i64::MIN + 1))),
+                ),
+                i64::MIN,
+                i64::MIN,
+            ),
+        ];
+        for (expr, want_lo, want_hi) in cases {
+            let conds = translate_hard_conditions(&t, &expr).expect("satisfiable bound");
+            assert!(
+                matches!(
+                    conds[0],
+                    Condition::Range { column_id: 3, lo, hi } if lo == want_lo && hi == want_hi
+                ),
+                "{expr:?}"
+            );
+        }
     }
 
     #[test]

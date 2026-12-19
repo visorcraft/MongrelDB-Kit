@@ -837,6 +837,13 @@ subqueries, unindexed columns, malformed shapes) raises `ValidationError`
 instead of being dropped, because a silently widened filter would return rows
 the caller excluded.
 
+Bounds no `i64` value can satisfy (`col > 9223372036854775807`,
+`col < -9223372036854775808`) also raise `ValidationError`: the engine's
+integer range is inclusive, so clamping them would match the sentinel value
+instead of nothing. `gte` / `lte` against the sentinels are unaffected, so a
+bi-temporal `valid_to_ts = i64::MAX` column works with `>= now` and
+`== i64::MAX`.
+
 ## Running this example
 
 Save the file as `kit_demo.py` and run:
