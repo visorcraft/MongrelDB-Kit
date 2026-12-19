@@ -6,7 +6,7 @@ This guide shows how to define a schema, run migrations, and perform CRUD with t
 
 ```toml
 [dependencies]
-mongreldb-kit = "0.70.2"
+mongreldb-kit = "0.70.3"
 serde_json = "1"
 ```
 
