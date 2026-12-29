@@ -366,3 +366,74 @@ fn index_create_bm25_builds_a_bm25_index() {
         schema.indexes
     );
 }
+
+#[test]
+fn diff_detects_bm25_kind_and_option_drift() {
+    let path = db_with_stored_schema(
+        r#"{"tables":[{"id":1,"name":"docs","columns":[
+            {"id":1,"name":"id","storage_type":"int64","application_type":"int64","nullable":false,"primary_key":true,"generated":false},
+            {"id":2,"name":"title","storage_type":"text","application_type":"text","nullable":false,"primary_key":false,"generated":false},
+            {"id":3,"name":"body","storage_type":"text","application_type":"text","nullable":false,"primary_key":false,"generated":false}
+        ],"primary_key":["id"],"indexes":[
+            {"name":"idx_title","columns":["title"],"unique":false,"kind":"bitmap"},
+            {"name":"idx_body","columns":["body"],"unique":false,"kind":"bm25","bm25_k1":1.2,"bm25_b":0.75,"bm25_lowercase":true,"bm25_stopwords":true,"bm25_stemming":true}
+        ]}]}"#,
+    );
+    let (_dir, code) = write_schema(
+        r#"{"tables":[{"id":1,"name":"docs","columns":[
+            {"id":1,"name":"id","storage_type":"int64","application_type":"int64","nullable":false,"primary_key":true,"generated":false},
+            {"id":2,"name":"title","storage_type":"text","application_type":"text","nullable":false,"primary_key":false,"generated":false},
+            {"id":3,"name":"body","storage_type":"text","application_type":"text","nullable":false,"primary_key":false,"generated":false}
+        ],"primary_key":["id"],"indexes":[
+            {"name":"idx_title","columns":["title"],"unique":false,"kind":"bm25"},
+            {"name":"idx_body","columns":["body"],"unique":false,"kind":"bm25","bm25_k1":1.6,"bm25_b":0.5,"bm25_lowercase":false,"bm25_stopwords":false,"bm25_stemming":false}
+        ]}]}"#,
+    );
+
+    bin()
+        .arg("diff")
+        .arg(&code)
+        .arg(&path)
+        .assert()
+        .success()
+        .stdout(contains("~ index docs.idx_title kind: Bitmap -> Bm25"))
+        .stdout(contains("~ index docs.idx_body bm25_k1: 1.2 -> 1.6"))
+        .stdout(contains("~ index docs.idx_body bm25_b: 0.75 -> 0.5"))
+        .stdout(contains(
+            "~ index docs.idx_body bm25_lowercase: true -> false",
+        ))
+        .stdout(contains(
+            "~ index docs.idx_body bm25_stopwords: true -> false",
+        ))
+        .stdout(contains(
+            "~ index docs.idx_body bm25_stemming: true -> false",
+        ));
+}
+
+#[test]
+fn diff_detects_small_representable_f32_bm25_drift() {
+    let path = db_with_stored_schema(
+        r#"{"tables":[{"id":1,"name":"docs","columns":[
+            {"id":1,"name":"id","storage_type":"int64","application_type":"int64","nullable":false,"primary_key":true,"generated":false},
+            {"id":2,"name":"body","storage_type":"text","application_type":"text","nullable":false,"primary_key":false,"generated":false}
+        ],"primary_key":["id"],"indexes":[
+            {"name":"idx_body","columns":["body"],"unique":false,"kind":"bm25","bm25_k1":1.2,"bm25_b":0.75}
+        ]}]}"#,
+    );
+    let (_dir, code) = write_schema(
+        r#"{"tables":[{"id":1,"name":"docs","columns":[
+            {"id":1,"name":"id","storage_type":"int64","application_type":"int64","nullable":false,"primary_key":true,"generated":false},
+            {"id":2,"name":"body","storage_type":"text","application_type":"text","nullable":false,"primary_key":false,"generated":false}
+        ],"primary_key":["id"],"indexes":[
+            {"name":"idx_body","columns":["body"],"unique":false,"kind":"bm25","bm25_k1":1.2,"bm25_b":0.7500005}
+        ]}]}"#,
+    );
+
+    bin()
+        .arg("diff")
+        .arg(&code)
+        .arg(&path)
+        .assert()
+        .success()
+        .stdout(contains("~ index docs.idx_body bm25_b:"));
+}

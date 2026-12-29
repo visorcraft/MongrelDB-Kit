@@ -287,7 +287,7 @@ export interface IndexOptions {
 	/** Product-quantizer training sample cap. */
 	annPqTrainingSamples?: number;
 	/** Product-quantizer deterministic training seed. */
-	annPqSeed?: number;
+	annPqSeed?: number | bigint;
 	/** Product-quantizer exact-rerank factor (0 disables). */
 	annPqRerankFactor?: number;
 	/** Product-quantization sub-vector count (required when

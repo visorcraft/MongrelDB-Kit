@@ -1009,7 +1009,7 @@ impl<'a> Transaction<'a> {
         let hits = self
             .db
             .core_db()
-            .search_for_current_principal(table, &request)
+            .search_for_current_principal_at_snapshot(table, &request, self.core.read_snapshot())
             .map_err(KitError::from)?;
         hits.into_iter()
             .map(|hit| crate::search::core_hit_to_kit(hit, t))

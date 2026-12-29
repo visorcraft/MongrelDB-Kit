@@ -29,7 +29,8 @@ import { rowsToTsv, tsvToRows } from './tsv.js';
 import { rowFromRowJs } from './rows.js';
 import {
 	internalTables,
-	kitSchemaCatalog
+	kitSchemaCatalog,
+	kitUniqueKeys
 } from './internalTables.js';
 import type { TableSpec, ColumnStorageType, CheckSpec } from './types.js';
 import { procedureJson, type ProcedureCallOptions, type ProcedureCallResult, type ProcedureSpec } from './procedure.js';
@@ -43,9 +44,17 @@ import {
 	type VirtualTableSpec
 } from './external.js';
 import { migrateSync as runMigrateSync, type Migration } from './migrate.js';
-import { isReferencedTable, deleteGuardsForTable, toCells, type ConstraintKit } from './constraints.js';
+import {
+	isReferencedTable,
+	deleteGuardsForTable,
+	pkValueFromRow,
+	toCells,
+	type ConstraintKit
+} from './constraints.js';
+import { KIT_KEY_VERSION, encodedPk, encodeUniqueKey } from './keys.js';
 import {
 	CommitOutcomeError,
+	KitDuplicateError,
 	KitError,
 	QueryIdConflictError,
 	QueryCancelledError,
@@ -287,6 +296,7 @@ type MongrelDatabase = NativeDatabase & {
 	): Promise<bigint>;
 	alterColumn(table: string, columnName: string, column: MongrelColumnSpec): bigint;
 	tableColumnSpecs(table: string): MongrelColumnSpec[];
+	tableIndexSpecs?(table: string): MongrelIndexSpec[];
 	createProcedure(spec: { json: string }): bigint;
 	createOrReplaceProcedure(spec: { json: string }): bigint;
 	dropProcedure(name: string): void;
@@ -570,6 +580,255 @@ function columnId(table: TableSpec, name: string): number {
 	return col.id;
 }
 
+function indexKindFromNative(kind: number): NonNullable<TableSpec['indexes'][number]['kind']> {
+	if (kind === addon.IndexKindSpec.FmIndex) return 'fm';
+	if (kind === addon.IndexKindSpec.Ann) return 'ann';
+	if (kind === addon.IndexKindSpec.Sparse) return 'sparse';
+	if (kind === addon.IndexKindSpec.MinHash) return 'minhash';
+	if (kind === addon.IndexKindSpec.LearnedRange) return 'learned_range';
+	if (kind === addon.IndexKindSpec.Bm25) return 'bm25';
+	return 'bitmap';
+}
+
+function logicalIndexName(physicalName: string, colName: string): string {
+	const suffix = `_${colName}`;
+	if (physicalName.endsWith(suffix) && physicalName.length > suffix.length) {
+		return physicalName.slice(0, -suffix.length);
+	}
+	return physicalName;
+}
+
+function kitIndexFromNative(spec: MongrelIndexSpec, colName: string): TableSpec['indexes'][number] {
+	const kind = indexKindFromNative(spec.kind);
+	const out: TableSpec['indexes'][number] = {
+		name: logicalIndexName(spec.name, colName),
+		columns: [colName],
+		unique: false,
+		kind,
+		predicate: spec.predicate
+	};
+	if (kind === 'ann') {
+		out.annQuantization =
+			spec.annQuantization === AnnQuantizationSpec.Dense
+				? 'dense'
+				: spec.annQuantization === AnnQuantizationSpec.Product
+					? 'product'
+					: 'binary_sign';
+		out.annAlgorithm =
+			spec.annAlgorithm === AnnAlgorithmSpec.DiskAnn
+				? 'diskann'
+				: spec.annAlgorithm === AnnAlgorithmSpec.Ivf
+					? 'ivf'
+					: 'hnsw';
+		out.annM = spec.annM;
+		out.annEfConstruction = spec.annEfConstruction;
+		out.annEfSearch = spec.annEfSearch;
+		if (spec.diskann) {
+			out.annDiskannR = spec.diskann.r;
+			out.annDiskannL = spec.diskann.l;
+			out.annDiskannBeamWidth = spec.diskann.beamWidth;
+			out.annDiskannAlpha = spec.diskann.alpha;
+		}
+		if (spec.ivf) {
+			out.annIvfNlist = spec.ivf.nlist;
+			out.annIvfNprobe = spec.ivf.nprobe;
+			out.annIvfTrainingSamples = spec.ivf.trainingSamples;
+		}
+		if (spec.product) {
+			out.annPqNumSubvectors = spec.product.numSubvectors;
+			out.annPqBits = spec.product.bits;
+			out.annPqTrainingSamples = spec.product.trainingSamples;
+			out.annPqSeed = spec.product.seed;
+			out.annPqRerankFactor = spec.product.rerankFactor;
+		}
+	}
+	if (kind === 'minhash') {
+		out.minhashPermutations = spec.minhashPermutations;
+		out.minhashBands = spec.minhashBands;
+	}
+	if (kind === 'learned_range') {
+		out.learnedRangeEpsilon = spec.learnedRangeEpsilon;
+	}
+	if (kind === 'bm25') {
+		out.bm25K1 = spec.bm25K1;
+		out.bm25B = spec.bm25B;
+		out.bm25Lowercase = spec.bm25Lowercase;
+		out.bm25Stopwords = spec.bm25Stopwords;
+		out.bm25Stemming = spec.bm25Stemming;
+	}
+	return out;
+}
+
+const DEFAULT_PQ_SEED = 0x9e3779b97f4a7c15n;
+
+function stringifyWithBigInt(value: unknown): string {
+	return JSON.stringify(value, (_key, item) => (typeof item === 'bigint' ? item.toString() : item));
+}
+
+function bm25F32Equal(a: number, b: number): boolean {
+	if (!Number.isFinite(a) || !Number.isFinite(b)) return false;
+	const fa = Math.fround(a);
+	const fb = Math.fround(b);
+	if (!Number.isFinite(fa) || !Number.isFinite(fb)) return false;
+	return fa === fb;
+}
+
+function physicalIndexMatches(physical: MongrelIndexSpec, expected: MongrelIndexSpec): boolean {
+	if (physical.columnId !== expected.columnId) return false;
+	if (physical.kind !== expected.kind) return false;
+	if ((physical.predicate ?? undefined) !== (expected.predicate ?? undefined)) return false;
+
+	if (expected.kind === addon.IndexKindSpec.Bm25) {
+		const pk1 = physical.bm25K1 ?? 1.2;
+		const ek1 = expected.bm25K1 ?? 1.2;
+		const pb = physical.bm25B ?? 0.75;
+		const eb = expected.bm25B ?? 0.75;
+		if (!bm25F32Equal(pk1, ek1)) return false;
+		if (!bm25F32Equal(pb, eb)) return false;
+		if ((physical.bm25Lowercase ?? true) !== (expected.bm25Lowercase ?? true)) return false;
+		if ((physical.bm25Stopwords ?? true) !== (expected.bm25Stopwords ?? true)) return false;
+		if ((physical.bm25Stemming ?? true) !== (expected.bm25Stemming ?? true)) return false;
+		return true;
+	}
+	if (expected.kind === addon.IndexKindSpec.Ann) {
+		const pQuant = physical.annQuantization ?? AnnQuantizationSpec.BinarySign;
+		const eQuant = expected.annQuantization ?? AnnQuantizationSpec.BinarySign;
+		const pAlgo = physical.annAlgorithm ?? AnnAlgorithmSpec.Hnsw;
+		const eAlgo = expected.annAlgorithm ?? AnnAlgorithmSpec.Hnsw;
+		if (pQuant !== eQuant || pAlgo !== eAlgo) return false;
+		if ((physical.annM ?? 16) !== (expected.annM ?? 16)) return false;
+		if ((physical.annEfConstruction ?? 64) !== (expected.annEfConstruction ?? 64)) return false;
+		if ((physical.annEfSearch ?? 64) !== (expected.annEfSearch ?? 64)) return false;
+		if (eAlgo === AnnAlgorithmSpec.DiskAnn) {
+			if ((physical.diskann?.r ?? 64) !== (expected.diskann?.r ?? 64)) return false;
+			if ((physical.diskann?.l ?? 128) !== (expected.diskann?.l ?? 128)) return false;
+			if ((physical.diskann?.beamWidth ?? 8) !== (expected.diskann?.beamWidth ?? 8)) return false;
+			if ((physical.diskann?.alpha ?? 120) !== (expected.diskann?.alpha ?? 120)) return false;
+		}
+		if (eAlgo === AnnAlgorithmSpec.Ivf) {
+			if ((physical.ivf?.nlist ?? 256) !== (expected.ivf?.nlist ?? 256)) return false;
+			if ((physical.ivf?.nprobe ?? 8) !== (expected.ivf?.nprobe ?? 8)) return false;
+			if (
+				(physical.ivf?.trainingSamples ?? 256_000) !==
+				(expected.ivf?.trainingSamples ?? 256_000)
+			) {
+				return false;
+			}
+		}
+		if (eQuant === AnnQuantizationSpec.Product) {
+			if ((physical.product?.numSubvectors ?? 0) !== (expected.product?.numSubvectors ?? 0)) return false;
+			if ((physical.product?.bits ?? 8) !== (expected.product?.bits ?? 8)) return false;
+			if (
+				(physical.product?.trainingSamples ?? 256_000) !==
+				(expected.product?.trainingSamples ?? 256_000)
+			) {
+				return false;
+			}
+			if (
+				(physical.product?.seed ?? DEFAULT_PQ_SEED) !==
+				(expected.product?.seed ?? DEFAULT_PQ_SEED)
+			) {
+				return false;
+			}
+			if ((physical.product?.rerankFactor ?? 5) !== (expected.product?.rerankFactor ?? 5)) {
+				return false;
+			}
+		}
+		return true;
+	}
+	if (expected.kind === addon.IndexKindSpec.MinHash) {
+		if ((physical.minhashPermutations ?? 128) !== (expected.minhashPermutations ?? 128)) return false;
+		if ((physical.minhashBands ?? 32) !== (expected.minhashBands ?? 32)) return false;
+		return true;
+	}
+	if (expected.kind === addon.IndexKindSpec.LearnedRange) {
+		if ((physical.learnedRangeEpsilon ?? 16) !== (expected.learnedRangeEpsilon ?? 16)) return false;
+		return true;
+	}
+	return true;
+}
+
+function sameKitIndexSemantics(
+	a: TableSpec['indexes'][number],
+	b: TableSpec['indexes'][number]
+): boolean {
+	const aKind = a.kind ?? 'bitmap';
+	const bKind = b.kind ?? 'bitmap';
+	if (aKind !== bKind) return false;
+	if ((a.predicate ?? undefined) !== (b.predicate ?? undefined)) return false;
+	if (aKind === 'bm25') {
+		return (
+			bm25F32Equal(a.bm25K1 ?? 1.2, b.bm25K1 ?? 1.2) &&
+			bm25F32Equal(a.bm25B ?? 0.75, b.bm25B ?? 0.75) &&
+			(a.bm25Lowercase ?? true) === (b.bm25Lowercase ?? true) &&
+			(a.bm25Stopwords ?? true) === (b.bm25Stopwords ?? true) &&
+			(a.bm25Stemming ?? true) === (b.bm25Stemming ?? true)
+		);
+	}
+	if (aKind === 'ann') {
+		const aAlgo = a.annAlgorithm ?? 'hnsw';
+		const bAlgo = b.annAlgorithm ?? 'hnsw';
+		const aQuant = a.annQuantization ?? 'binary_sign';
+		const bQuant = b.annQuantization ?? 'binary_sign';
+		if (
+			aQuant !== bQuant ||
+			aAlgo !== bAlgo ||
+			(a.annM ?? 16) !== (b.annM ?? 16) ||
+			(a.annEfConstruction ?? 64) !== (b.annEfConstruction ?? 64) ||
+			(a.annEfSearch ?? 64) !== (b.annEfSearch ?? 64)
+		) {
+			return false;
+		}
+		if (aAlgo === 'diskann') {
+			if (
+				(a.annDiskannR ?? 64) !== (b.annDiskannR ?? 64) ||
+				(a.annDiskannL ?? 128) !== (b.annDiskannL ?? 128) ||
+				(a.annDiskannBeamWidth ?? 8) !== (b.annDiskannBeamWidth ?? 8) ||
+				(a.annDiskannAlpha ?? 120) !== (b.annDiskannAlpha ?? 120)
+			) {
+				return false;
+			}
+		}
+		if (aAlgo === 'ivf') {
+			if (
+				(a.annIvfNlist ?? 256) !== (b.annIvfNlist ?? 256) ||
+				(a.annIvfNprobe ?? 8) !== (b.annIvfNprobe ?? 8) ||
+				(a.annIvfTrainingSamples ?? 256_000) !== (b.annIvfTrainingSamples ?? 256_000)
+			) {
+				return false;
+			}
+		}
+		if (aQuant === 'product') {
+			const aSeed = a.annPqSeed !== undefined ? BigInt(a.annPqSeed) : DEFAULT_PQ_SEED;
+			const bSeed = b.annPqSeed !== undefined ? BigInt(b.annPqSeed) : DEFAULT_PQ_SEED;
+			if (
+				(a.annPqNumSubvectors ?? 0) !== (b.annPqNumSubvectors ?? 0) ||
+				(a.annPqBits ?? 8) !== (b.annPqBits ?? 8) ||
+				(a.annPqTrainingSamples ?? 256_000) !== (b.annPqTrainingSamples ?? 256_000) ||
+				aSeed !== bSeed ||
+				(a.annPqRerankFactor ?? 5) !== (b.annPqRerankFactor ?? 5)
+			) {
+				return false;
+			}
+		}
+		return true;
+	}
+	if (aKind === 'minhash') {
+		return (
+			(a.minhashPermutations ?? 128) === (b.minhashPermutations ?? 128) &&
+			(a.minhashBands ?? 32) === (b.minhashBands ?? 32)
+		);
+	}
+	if (aKind === 'learned_range') {
+		return (a.learnedRangeEpsilon ?? 16) === (b.learnedRangeEpsilon ?? 16);
+	}
+	return true;
+}
+
+function indexSpecsEqual(a: TableSpec['indexes'], b: TableSpec['indexes']): boolean {
+	return stringifyWithBigInt(a) === stringifyWithBigInt(b);
+}
+
 function alignTableColumnIds(table: TableSpec, physicalColumns: MongrelColumnSpec[]): void {
 	const physicalByName = new Map(physicalColumns.map((col) => [col.name, col.id]));
 	const used = new Set<number>();
@@ -692,7 +951,16 @@ export async function runTxn(
 	throw lastErr;
 }
 
+type PendingIndexJob = {
+	tableName: string;
+	action: 'create' | 'replace';
+	expectedOldName?: string;
+	index: TableSpec['indexes'][number];
+};
+
 export class KitDatabase {
+	private readonly pendingIndexJobs = new Map<bigint, PendingIndexJob>();
+
 	private constructor(
 		private readonly db: MongrelDatabase,
 		public readonly schema: Schema
@@ -707,15 +975,7 @@ export class KitDatabase {
 			db = addon.Database.withPath(path);
 		}
 
-		const kitDb = new KitDatabase(db, schema);
-		kitDb.ensureInternalTables();
-		kitDb.alignExistingTableColumnIds(internalTables);
-		kitDb.alignExistingTableColumnIds(schema.tablesList());
-		for (const table of schema.tablesList()) {
-			kitDb.ensureAppTable(table);
-		}
-		kitDb.writeSchemaCatalog();
-		return kitDb;
+		return KitDatabase.initialize(db, schema);
 	}
 
 	static openSync(
@@ -806,14 +1066,26 @@ export class KitDatabase {
 
 	private static initialize(db: MongrelDatabase, schema: Schema): KitDatabase {
 		const kitDb = new KitDatabase(db, schema);
-		kitDb.ensureInternalTables();
-		kitDb.alignExistingTableColumnIds(internalTables);
-		kitDb.alignExistingTableColumnIds(schema.tablesList());
-		for (const table of schema.tablesList()) {
-			kitDb.ensureAppTable(table);
+		try {
+			kitDb.ensureInternalTables();
+			kitDb.alignExistingTableColumnIds(internalTables);
+			kitDb.alignExistingTableColumnIds(schema.tablesList());
+			for (const table of schema.tablesList()) {
+				kitDb.ensureAppTable(table);
+			}
+			kitDb.reconcileSchemaIndexes(undefined, false);
+			kitDb.writeSchemaCatalog();
+			return kitDb;
+		} catch (error) {
+			if (typeof db.close === 'function') {
+				try {
+					db.close();
+				} catch {
+					// preserve the original initialization error
+				}
+			}
+			throw error;
 		}
-		kitDb.writeSchemaCatalog();
-		return kitDb;
 	}
 
 	private ensureInternalTables(): void {
@@ -840,28 +1112,265 @@ export class KitDatabase {
 		this.db.createTable(table.name, toMongrelSchema(table));
 	}
 
-	private ensureDeclaredIndexes(table: TableSpec): void {
-		for (const index of table.indexes) {
-			if (index.unique || index.columns.length !== 1) continue;
-			try {
-				const jobId = this.startCreateIndex(table.name, index);
-				this.waitIndexBuildSync(jobId);
-			} catch (error) {
-				const message = error instanceof Error ? error.message : String(error);
-				if (/already exists/i.test(message)) continue;
-				throw error;
-			}
+	private physicalIndexSpecs(tableName: string): MongrelIndexSpec[] {
+		if (typeof this.db.tableIndexSpecs !== 'function') {
+			throw new Error(
+				'Native @visorcraft/mongreldb >= 0.71.0 with tableIndexSpecs() is required to inspect and reconcile table indexes'
+			);
 		}
+		return this.db.tableIndexSpecs(tableName);
 	}
 
-	private waitIndexBuildSync(jobId: bigint): void {
+	private findMatchingPhysicalIndex(
+		physicalIndexes: MongrelIndexSpec[],
+		index: TableSpec['indexes'][number],
+		expected: MongrelIndexSpec,
+		colIndex: number
+	): MongrelIndexSpec | undefined {
+		const exact = physicalIndexes.find((candidate) => candidate.name === expected.name);
+		if (exact) return exact;
+		if (index.columns.length === 1 || colIndex === 0) {
+			const direct = physicalIndexes.find(
+				(candidate) => candidate.name === index.name && candidate.columnId === expected.columnId
+			);
+			if (direct) return direct;
+		}
+		return undefined;
+	}
+
+	private planUniqueGuardsForTable(table: TableSpec): Array<{
+		encodedKey: string;
+		constraintName: string;
+		ownerPk: string;
+	}> {
+		const uniqueIndexes = table.indexes.filter((idx) => idx.unique);
+		if (uniqueIndexes.length === 0) {
+			return [];
+		}
+
+		const constraintsToCheck: TableSpec['unique'] = [];
+		const seenNames = new Set<string>();
+		for (const idx of uniqueIndexes) {
+			const matching = table.unique.find(
+				(u) =>
+					u.columns.length === idx.columns.length &&
+					u.columns.every((c, i) => c === idx.columns[i])
+			);
+			const constraint = matching ?? { name: idx.name, columns: idx.columns };
+			if (!seenNames.has(constraint.name)) {
+				seenNames.add(constraint.name);
+				constraintsToCheck.push(constraint);
+			}
+		}
+		if (constraintsToCheck.length === 0) {
+			return [];
+		}
+
+		const nativeTable = this.db.table(table.name) as unknown as {
+			queryPage?: (conditions: ConditionSpec[], limit: number, offset: number) => RowJs[];
+			query?: (conditions: ConditionSpec[]) => RowJs[];
+		};
+		const rows: Record<string, unknown>[] = [];
+		if (typeof nativeTable.queryPage === 'function') {
+			let offset = 0;
+			for (;;) {
+				const page = nativeTable.queryPage([], 10_000, offset);
+				for (const r of page) rows.push(rowFromRowJs(table, r));
+				if (page.length < 10_000) break;
+				offset += page.length;
+			}
+		} else if (typeof nativeTable.query === 'function') {
+			for (const r of nativeTable.query([])) rows.push(rowFromRowJs(table, r));
+		}
+		if (rows.length === 0) {
+			return [];
+		}
+
+		const ukHandle = this.db.table('__kit_unique_keys') as unknown as {
+			queryPage?: (conditions: ConditionSpec[], limit: number, offset: number) => RowJs[];
+			query?: (conditions: ConditionSpec[]) => RowJs[];
+		};
+		const ownerFilter: ConditionSpec[] = [
+			{
+				kind: addon.ConditionKind.BitmapEq,
+				columnId: columnId(kitUniqueKeys, 'owner_table'),
+				text: table.name
+			}
+		];
+		const encodedKeyColId = columnId(kitUniqueKeys, 'encoded_key');
+		const ownerPkColId = columnId(kitUniqueKeys, 'owner_pk');
+		const existingByKey = new Map<string, Set<string>>();
+		const collectGuard = (guard: RowJs) => {
+			const encodedKey = guard.cells.find((c) => c.columnId === encodedKeyColId)?.text;
+			const ownerPk = guard.cells.find((c) => c.columnId === ownerPkColId)?.text ?? '';
+			if (encodedKey) {
+				let owners = existingByKey.get(encodedKey);
+				if (!owners) {
+					owners = new Set<string>();
+					existingByKey.set(encodedKey, owners);
+				}
+				owners.add(ownerPk);
+			}
+		};
+		if (typeof ukHandle.queryPage === 'function') {
+			let offset = 0;
+			for (;;) {
+				const guards = ukHandle.queryPage(ownerFilter, 10_000, offset);
+				for (const guard of guards) collectGuard(guard);
+				if (guards.length < 10_000) break;
+				offset += guards.length;
+			}
+		} else if (typeof ukHandle.query === 'function') {
+			for (const guard of ukHandle.query(ownerFilter)) collectGuard(guard);
+		}
+
+		// Never delete existing guard rows here: `queryPage` on `table.name` is
+		// subject to RLS, so rows omitted from `rows` may still exist and own
+		// valid guards. Only insert missing guards for visible rows and fail
+		// closed if an existing guard for the same key belongs to another PK.
+		const toInsert: Array<{ encodedKey: string; constraintName: string; ownerPk: string }> = [];
+		for (const uq of constraintsToCheck) {
+			const seen = new Map<string, string>();
+			for (const row of rows) {
+				const values = uq.columns.map((colName) =>
+					row[colName] === undefined ? null : row[colName]
+				) as (string | bigint | null)[];
+				if (values.some((value) => value === null)) continue;
+				const encodedKey = encodeUniqueKey(KIT_KEY_VERSION, uq.name, values);
+				const ownerPk = encodedPk(pkValueFromRow(table, row));
+				const prior = seen.get(encodedKey);
+				if (prior !== undefined && prior !== ownerPk) {
+					throw new KitDuplicateError(table.name, uq.name);
+				}
+				seen.set(encodedKey, ownerPk);
+
+				const existingOwners = existingByKey.get(encodedKey);
+				if (existingOwners) {
+					for (const existingOwner of existingOwners) {
+						if (existingOwner !== ownerPk) {
+							throw new KitDuplicateError(table.name, uq.name);
+						}
+					}
+					if (existingOwners.has(ownerPk)) {
+						continue;
+					}
+				}
+				toInsert.push({ encodedKey, constraintName: uq.name, ownerPk });
+			}
+		}
+
+		return toInsert;
+	}
+
+	private commitUniqueGuards(
+		tableName: string,
+		toInsert: Array<{ encodedKey: string; constraintName: string; ownerPk: string }>
+	): void {
+		if (toInsert.length === 0) return;
+
+		const now = isoNow();
+		const encodedKeyColId = columnId(kitUniqueKeys, 'encoded_key');
+		const constraintNameColId = columnId(kitUniqueKeys, 'constraint_name');
+		const ownerTableColId = columnId(kitUniqueKeys, 'owner_table');
+		const ownerPkColId = columnId(kitUniqueKeys, 'owner_pk');
+		const createdAtColId = columnId(kitUniqueKeys, 'created_at');
+
+		if (typeof this.db.begin === 'function') {
+			runSyncTxn(this, (txn) => {
+				for (const entry of toInsert) {
+					txn.put('__kit_unique_keys', [
+						{ columnId: encodedKeyColId, text: entry.encodedKey },
+						{ columnId: constraintNameColId, text: entry.constraintName },
+						{ columnId: ownerTableColId, text: tableName },
+						{ columnId: ownerPkColId, text: entry.ownerPk },
+						{ columnId: createdAtColId, text: now }
+					]);
+				}
+			});
+			return;
+		}
+
+		const ukHandle = this.db.table('__kit_unique_keys');
+		for (const entry of toInsert) {
+			ukHandle.put([
+				{ columnId: encodedKeyColId, text: entry.encodedKey },
+				{ columnId: constraintNameColId, text: entry.constraintName },
+				{ columnId: ownerTableColId, text: tableName },
+				{ columnId: ownerPkColId, text: entry.ownerPk },
+				{ columnId: createdAtColId, text: now }
+			]);
+		}
+		ukHandle.commit();
+	}
+
+	private ensureDeclaredIndexes(table: TableSpec): void {
+		let physicalIndexes = this.physicalIndexSpecs(table.name);
+		const missing: Array<{
+			index: TableSpec['indexes'][number];
+			expected: MongrelIndexSpec;
+			colIndex: number;
+		}> = [];
+
+		for (const index of table.indexes) {
+			for (let colIndex = 0; colIndex < index.columns.length; colIndex++) {
+				const colName = index.columns[colIndex]!;
+				const expected = toMongrelIndex(table, index, colName);
+				const existing = this.findMatchingPhysicalIndex(
+					physicalIndexes,
+					index,
+					expected,
+					colIndex
+				);
+				if (existing) {
+					if (!physicalIndexMatches(existing, expected)) {
+						throw new Error(
+							`Existing index "${existing.name}" on table "${table.name}" is incompatible with declared index "${index.name}" (kind ${index.kind ?? 'bitmap'})`
+						);
+					}
+					continue;
+				}
+				missing.push({ index, expected, colIndex });
+			}
+		}
+
+		// Validate uniqueness read-only BEFORE building physical indexes, and only
+		// commit guard mutations AFTER every physical index build succeeds.
+		const guardsToInsert = this.planUniqueGuardsForTable(table);
+
+		for (const { index, expected, colIndex } of missing) {
+			const jobId = this.db.startCreateIndex(table.name, expected);
+			this.waitIndexBuildSync(jobId, table.name, index, expected, colIndex);
+			physicalIndexes = this.physicalIndexSpecs(table.name);
+		}
+
+		this.commitUniqueGuards(table.name, guardsToInsert);
+	}
+
+	private waitIndexBuildSync(
+		jobId: bigint,
+		tableName: string,
+		declaredIndex: TableSpec['indexes'][number],
+		expected: MongrelIndexSpec,
+		colIndex: number
+	): void {
 		const deadline = Date.now() + 60_000;
 		const lock = new Int32Array(new SharedArrayBuffer(4));
 		while (Date.now() < deadline) {
-			const job = this.indexBuild(jobId);
+			const job = this.db.indexJob(jobId);
 			if (job.state === 'succeeded') return;
 			if (job.state === 'failed') {
-				if (/already exists/i.test(job.error ?? '')) return;
+				if (/already exists/i.test(job.error ?? '')) {
+					const physical = this.physicalIndexSpecs(tableName);
+					const existing = this.findMatchingPhysicalIndex(
+						physical,
+						declaredIndex,
+						expected,
+						colIndex
+					);
+					if (existing && physicalIndexMatches(existing, expected)) {
+						return;
+					}
+				}
 				throw new Error(`Index build ${jobId} failed: ${job.error ?? job.state}`);
 			}
 			Atomics.wait(lock, 0, 0, 20);
@@ -869,9 +1378,173 @@ export class KitDatabase {
 		throw new Error(`Index build ${jobId} timed out`);
 	}
 
-	private writeSchemaCatalog(): void {
+	private reconcileSchemaIndexes(jobId?: bigint, persist = true): void {
+		const pending = jobId !== undefined ? this.pendingIndexJobs.get(jobId) : undefined;
+
+		let changed = false;
+		const tableNames = new Set(this.db.tableNames());
+		const plannedIndexes = new Map<string, TableSpec['indexes']>();
+
+		for (const table of this.schema.tablesList()) {
+			if (!tableNames.has(table.name)) continue;
+
+			const candidateIndexes: TableSpec['indexes'] = table.indexes.map((idx) => ({
+				...idx,
+				columns: [...idx.columns]
+			}));
+
+			if (pending && pending.tableName === table.name) {
+				if (pending.action === 'create') {
+					if (!candidateIndexes.some((i) => i.name === pending.index.name)) {
+						candidateIndexes.push({
+							...pending.index,
+							columns: [...pending.index.columns]
+						});
+					}
+				} else if (pending.action === 'replace') {
+					const oldPos = candidateIndexes.findIndex((i) => i.name === pending.expectedOldName);
+					if (oldPos >= 0) {
+						candidateIndexes.splice(oldPos, 1, {
+							...pending.index,
+							columns: [...pending.index.columns]
+						});
+					} else {
+						const existingPos = candidateIndexes.findIndex((i) => i.name === pending.index.name);
+						if (existingPos >= 0) {
+							candidateIndexes[existingPos] = {
+								...pending.index,
+								columns: [...pending.index.columns]
+							};
+						} else {
+							candidateIndexes.push({
+								...pending.index,
+								columns: [...pending.index.columns]
+							});
+						}
+					}
+				}
+			}
+
+			const physicalIndexes = this.physicalIndexSpecs(table.name);
+			const nextIndexes: TableSpec['indexes'] = [];
+			{
+				const colNames = new Map(table.columns.map((c) => [c.id, c.name]));
+				const autoBacking = new Set<string>();
+				for (const pk of table.primaryKey) {
+					autoBacking.add(`pk_${pk}:${pk}`);
+				}
+				for (const fk of table.foreignKeys) {
+					for (const colName of fk.columns) {
+						autoBacking.add(`fk_${fk.name}_${colName}:${colName}`);
+					}
+				}
+				for (const uq of table.unique) {
+					for (const colName of uq.columns) {
+						autoBacking.add(`uq_${uq.name}_${colName}:${colName}`);
+					}
+				}
+
+				const physical: Array<{ spec: MongrelIndexSpec; colName: string }> = [];
+				for (const spec of physicalIndexes) {
+					const colName = colNames.get(spec.columnId);
+					if (!colName) continue;
+					if (
+						spec.kind === addon.IndexKindSpec.Bitmap &&
+						autoBacking.has(`${spec.name}:${colName}`) &&
+						!candidateIndexes.some(
+							(i) => i.name === spec.name || `${i.name}_${colName}` === spec.name
+						)
+					) {
+						continue;
+					}
+					physical.push({ spec, colName });
+				}
+
+				const matched = new Array<boolean>(physical.length).fill(false);
+
+				for (const existing of candidateIndexes) {
+					const survivingColumns: string[] = [];
+					let prototype: TableSpec['indexes'][number] | null = null;
+					for (let colIdx = 0; colIdx < existing.columns.length; colIdx++) {
+						const colName = existing.columns[colIdx]!;
+						const expectedPhysical = `${existing.name}_${colName}`;
+						let pos = physical.findIndex(
+							(entry, idx) =>
+								!matched[idx] && entry.colName === colName && entry.spec.name === expectedPhysical
+						);
+						if (pos < 0 && (existing.columns.length === 1 || colIdx === 0)) {
+							pos = physical.findIndex(
+								(entry, idx) =>
+									!matched[idx] && entry.colName === colName && entry.spec.name === existing.name
+							);
+						}
+						if (pos >= 0) {
+							const recovered = kitIndexFromNative(physical[pos]!.spec, colName);
+							if (prototype !== null) {
+								if (!sameKitIndexSemantics(prototype, recovered)) {
+									continue;
+								}
+							} else {
+								prototype = recovered;
+							}
+							matched[pos] = true;
+							survivingColumns.push(colName);
+						}
+					}
+					if (prototype !== null) {
+						nextIndexes.push({
+							...prototype,
+							name: existing.name,
+							columns: survivingColumns,
+							unique: existing.unique
+						});
+					}
+				}
+
+				for (let i = 0; i < physical.length; i++) {
+					if (matched[i]) continue;
+					const { spec, colName } = physical[i]!;
+					const recovered = kitIndexFromNative(spec, colName);
+					const group = nextIndexes.find(
+						(existing) =>
+							!existing.unique &&
+							existing.name === recovered.name &&
+							!existing.columns.includes(colName) &&
+							sameKitIndexSemantics(existing, recovered)
+					);
+					if (group) {
+						group.columns.push(colName);
+					} else if (nextIndexes.some((existing) => existing.name === recovered.name)) {
+						nextIndexes.push({ ...recovered, name: spec.name });
+					} else {
+						nextIndexes.push(recovered);
+					}
+				}
+			}
+
+			if (!indexSpecsEqual(table.indexes, nextIndexes)) {
+				plannedIndexes.set(table.name, nextIndexes);
+				changed = true;
+			}
+		}
+
+		// Persist to the catalog BEFORE committing in-memory schema mutations or
+		// clearing pending job state so a persistence failure stays retryable.
+		if (changed && persist) {
+			this.writeSchemaCatalog(plannedIndexes);
+		}
+		for (const [tableName, nextIndexes] of plannedIndexes) {
+			const table = this.schema.table(tableName);
+			table.indexes.splice(0, table.indexes.length, ...nextIndexes);
+		}
+		if (jobId !== undefined && pending) {
+			this.pendingIndexJobs.delete(jobId);
+		}
+	}
+
+	private writeSchemaCatalog(overrideIndexes?: Map<string, TableSpec['indexes']>): void {
 		const catalog = this.db.table('__kit_schema_catalog');
-		const schemaJson = JSON.stringify(
+		const schemaJson = stringifyWithBigInt(
 			this.schema.tablesList().map((t) => ({
 				tableId: t.tableId,
 				name: t.name,
@@ -890,7 +1563,7 @@ export class KitDatabase {
 					regex: c.regex?.source
 				})),
 				primaryKey: t.primaryKey,
-				indexes: t.indexes,
+				indexes: overrideIndexes?.get(t.name) ?? t.indexes,
 				foreignKeys: t.foreignKeys,
 				unique: t.unique,
 				checks: t.checks.map((c: CheckSpec) => ({ name: c.name }))
@@ -921,13 +1594,26 @@ export class KitDatabase {
 	/** Start an online single-column index build and return its durable job id. */
 	startCreateIndex(tableName: string, index: TableSpec['indexes'][number]): bigint {
 		const table = this.schema.table(tableName);
+		if (index.unique) {
+			throw new Error(
+				'Online index jobs do not manage unique constraints; use an addIndex migration instead'
+			);
+		}
 		if (index.columns.length !== 1) {
 			throw new Error('Online index jobs require exactly one column');
 		}
-		return this.db.startCreateIndex(
+		if (table.indexes.some((existing) => existing.name === index.name)) {
+			throw new Error(`Index "${index.name}" already exists on "${tableName}"`);
+		}
+		const colName = index.columns[0]!;
+		const spec = toMongrelIndex(table, index, colName);
+		const jobId = this.db.startCreateIndex(tableName, spec);
+		this.pendingIndexJobs.set(jobId, {
 			tableName,
-			toMongrelIndex(table, index, index.columns[0]!)
-		);
+			action: 'create',
+			index: { ...index, columns: [...index.columns] }
+		});
+		return jobId;
 	}
 
 	/** Replace an existing single-column index without exposing a partial index. */
@@ -937,25 +1623,56 @@ export class KitDatabase {
 		replacement: TableSpec['indexes'][number]
 	): bigint {
 		const table = this.schema.table(tableName);
-		const old = table.indexes.find((index) => index.name === expectedOldName);
+		let old = table.indexes.find((index) => index.name === expectedOldName);
+		if (!old) {
+			this.reconcileSchemaIndexes();
+			old = table.indexes.find((index) => index.name === expectedOldName);
+		}
 		if (!old) {
 			throw new Error(`Index "${expectedOldName}" does not exist on "${tableName}"`);
+		}
+		if (old.unique || replacement.unique) {
+			throw new Error('Online index replacement does not manage unique constraints');
 		}
 		if (old.columns.length !== 1 || replacement.columns.length !== 1) {
 			throw new Error('Online index jobs require exactly one column');
 		}
-		const column = old.columns[0]!;
-		const replacementIndex = toMongrelIndex(table, replacement, replacement.columns[0]!);
-		const appended = `${old.name}_${column}`;
-		try {
-			return this.db.startReplaceIndex(tableName, appended, replacementIndex);
-		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			if (old.name.endsWith(`_${column}`) && /does not exist/i.test(message)) {
-				return this.db.startReplaceIndex(tableName, old.name, replacementIndex);
-			}
-			throw error;
+		if (
+			replacement.name !== expectedOldName &&
+			table.indexes.some((existing) => existing.name === replacement.name)
+		) {
+			throw new Error(`Index "${replacement.name}" already exists on "${tableName}"`);
 		}
+		const column = old.columns[0]!;
+		const replacementColumn = replacement.columns[0]!;
+		const colId = columnId(table, column);
+		const appended = `${old.name}_${column}`;
+		const physicalIndexes = this.physicalIndexSpecs(tableName);
+
+		let oldPhysical: string | undefined;
+		if (physicalIndexes.some((idx) => idx.name === appended)) {
+			oldPhysical = appended;
+		} else if (physicalIndexes.some((idx) => idx.name === old.name && idx.columnId === colId)) {
+			oldPhysical = old.name;
+		}
+
+		const replacementIndex = toMongrelIndex(table, replacement, replacementColumn);
+		if (oldPhysical === old.name && replacement.name === old.name && replacementColumn === column) {
+			replacementIndex.name = old.name;
+		}
+
+		const jobId = this.db.startReplaceIndex(
+			tableName,
+			oldPhysical ?? appended,
+			replacementIndex
+		);
+		this.pendingIndexJobs.set(jobId, {
+			tableName,
+			action: 'replace',
+			expectedOldName,
+			index: { ...replacement, columns: [...replacement.columns] }
+		});
+		return jobId;
 	}
 
 	resumeIndexBuild(jobId: bigint): void {
@@ -967,11 +1684,23 @@ export class KitDatabase {
 	}
 
 	indexBuild(jobId: bigint): IndexJobInfo {
-		return this.db.indexJob(jobId);
+		const job = this.db.indexJob(jobId);
+		if (job.state === 'succeeded') {
+			this.reconcileSchemaIndexes(jobId);
+		} else if (job.state === 'failed' || job.state === 'cancelled') {
+			this.pendingIndexJobs.delete(jobId);
+		}
+		return job;
 	}
 
-	waitIndexBuild(jobId: bigint, timeoutMs?: number): Promise<IndexJobInfo> {
-		return this.db.waitIndexJob(jobId, timeoutMs) as Promise<IndexJobInfo>;
+	async waitIndexBuild(jobId: bigint, timeoutMs?: number): Promise<IndexJobInfo> {
+		const job = (await this.db.waitIndexJob(jobId, timeoutMs)) as IndexJobInfo;
+		if (job.state === 'succeeded') {
+			this.reconcileSchemaIndexes(jobId);
+		} else if (job.state === 'failed' || job.state === 'cancelled') {
+			this.pendingIndexJobs.delete(jobId);
+		}
+		return job;
 	}
 
 	tableNames(): string[] {
@@ -1529,15 +2258,38 @@ export class KitDatabase {
 		}
 	): SearchHitJs[] {
 		const schema = this.schema.table(table);
-		const retrievers: RetrieverSpecJs[] = spec.retrievers.map((retriever) => {
+		const unnamedKindCounts = new Map<string, number>();
+		const usedNames = new Set<string>();
+		for (const retriever of spec.retrievers) {
+			if (retriever.name !== undefined) {
+				usedNames.add(retriever.name);
+			} else {
+				unnamedKindCounts.set(retriever.kind, (unnamedKindCounts.get(retriever.kind) ?? 0) + 1);
+			}
+		}
+		const retrievers: RetrieverSpecJs[] = spec.retrievers.map((retriever, idx) => {
 			const column = schema.columns.find((candidate) => candidate.name === retriever.column);
 			if (!column) {
 				throw new Error(`unknown column "${retriever.column}"`);
 			}
+			let name = retriever.name;
+			if (name === undefined) {
+				if ((unnamedKindCounts.get(retriever.kind) ?? 0) === 1 && !usedNames.has(retriever.kind)) {
+					name = retriever.kind;
+				} else {
+					let suffix = idx;
+					name = `${retriever.kind}_${suffix}`;
+					while (usedNames.has(name)) {
+						suffix += 1;
+						name = `${retriever.kind}_${suffix}`;
+					}
+				}
+				usedNames.add(name);
+			}
 			const base = {
 				kind: retriever.kind,
 				columnId: column.id,
-				name: retriever.name ?? retriever.kind,
+				name,
 				weight: retriever.weight ?? 1,
 				k: retriever.k
 			};

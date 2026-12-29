@@ -400,9 +400,46 @@ fn temp_rebuild_name(core: &CoreDatabase, table_name: &str) -> String {
     unreachable!("unbounded rebuild temp name search must return")
 }
 
+fn preserve_physical_index_names(
+    target_schema: &mut mongreldb_core::schema::Schema,
+    target: &KitTable,
+    existing_indexes: &[mongreldb_core::schema::IndexDef],
+) {
+    for idx in &target.indexes {
+        for (col_idx, col_name) in idx.columns.iter().enumerate() {
+            let Some(col) = target.column(col_name) else {
+                continue;
+            };
+            let col_id = col.id as u16;
+            let default_physical = format!("{}_{}", idx.name, col_name);
+            let has_default = existing_indexes
+                .iter()
+                .any(|existing| existing.name == default_physical && existing.column_id == col_id);
+            if !has_default
+                && (idx.columns.len() == 1 || col_idx == 0)
+                && existing_indexes
+                    .iter()
+                    .any(|existing| existing.name == idx.name && existing.column_id == col_id)
+            {
+                if let Some(def) = target_schema
+                    .indexes
+                    .iter_mut()
+                    .find(|def| def.name == default_physical && def.column_id == col_id)
+                {
+                    def.name = idx.name.clone();
+                }
+            }
+        }
+    }
+}
+
 fn rebuild_table(core: &CoreDatabase, target: &KitTable) -> Result<()> {
     let rows = visible_internal_rows(core, &target.name)?;
-    let target_schema = to_core_schema(target)?;
+    let mut target_schema = to_core_schema(target)?;
+    if let Ok(handle) = core.table(&target.name) {
+        let existing_indexes = handle.lock().schema().indexes.clone();
+        preserve_physical_index_names(&mut target_schema, target, &existing_indexes);
+    }
     let temp_name = temp_rebuild_name(core, &target.name);
 
     core.create_table(&temp_name, target_schema.clone())

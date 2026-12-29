@@ -225,12 +225,31 @@ function toMongrelColumnSpec(table: TableSpec, column: ColumnSpec): MongrelColum
 	};
 }
 
-function toMongrelSchema(table: TableSpec): MongrelSchemaSpec {
+function toMongrelSchema(
+	table: TableSpec,
+	existingPhysical?: Array<{ name: string; columnId: number }> | null
+): MongrelSchemaSpec {
 	const indexes: MongrelSchemaSpec['indexes'] = table.indexes.flatMap((idx) =>
-		idx.columns.map((colName) => {
+		idx.columns.map((colName, colIdx) => {
 			const col = table.columns.find((c) => c.name === colName);
 			if (!col) {
 				throw new Error(`Index column "${colName}" not found in table "${table.name}"`);
+			}
+			const defaultPhysical = `${idx.name}_${colName}`;
+			let physicalName = defaultPhysical;
+			if (existingPhysical && existingPhysical.length > 0) {
+				const hasDefault = existingPhysical.some(
+					(existing) => existing.name === defaultPhysical && existing.columnId === col.id
+				);
+				if (
+					!hasDefault &&
+					(idx.columns.length === 1 || colIdx === 0) &&
+					existingPhysical.some(
+						(existing) => existing.name === idx.name && existing.columnId === col.id
+					)
+				) {
+					physicalName = idx.name;
+				}
 			}
 			const isAnn = idx.kind === 'ann';
 			const quantization = isAnn
@@ -248,7 +267,7 @@ function toMongrelSchema(table: TableSpec): MongrelSchemaSpec {
 						: AnnAlgorithmSpec.Hnsw
 				: undefined;
 			return {
-				name: `${idx.name}_${colName}`,
+				name: physicalName,
 				columnId: col.id,
 				kind:
 					idx.kind === 'fm'
@@ -1136,9 +1155,12 @@ function renameColumnReferences(table: TableSpec, oldName: string, newName: stri
 
 function rebuildTableSync(kit: KitDatabase, table: TableSpec, updatedTable: TableSpec): void {
 	const db = kit.nativeDb;
+	const existingPhysical =
+		typeof db.tableIndexSpecs === 'function' ? db.tableIndexSpecs(table.name) : null;
+	const targetSchema = toMongrelSchema(updatedTable, existingPhysical);
 	const tempName = `__kit_tmp_rebuild_${table.name}_${Date.now()}`;
 
-	db.createTable(tempName, toMongrelSchema(updatedTable));
+	db.createTable(tempName, targetSchema);
 	try {
 		const rows = fullScanRows(db, table);
 		for (const { row } of rows) {
@@ -1147,7 +1169,7 @@ function rebuildTableSync(kit: KitDatabase, table: TableSpec, updatedTable: Tabl
 		db.table(tempName).commit();
 
 		db.dropTable(table.name);
-		db.createTable(table.name, toMongrelSchema(updatedTable));
+		db.createTable(table.name, targetSchema);
 
 		const tempRows = fullScanRows(db, { ...updatedTable, name: tempName });
 		for (const { row } of tempRows) {
@@ -1229,7 +1251,9 @@ export async function addIndex(kit: KitDatabase, tableName: string, index: Index
 			`Index "${index.name}" build failed on "${tableName}": ${job.error ?? job.state}`
 		);
 	}
-	table.indexes.push(index);
+	if (!table.indexes.some((candidate) => candidate.name === index.name)) {
+		table.indexes.push(index);
+	}
 }
 
 /** Replace one non-unique single-column index through the hidden-generation job path. */
@@ -1256,7 +1280,14 @@ export async function replaceIndex(
 			`Index "${expectedOldName}" replacement failed on "${tableName}": ${job.error ?? job.state}`
 		);
 	}
-	table.indexes[oldPosition] = replacement;
+	if (!table.indexes.some((candidate) => candidate.name === replacement.name)) {
+		const currentOldPos = table.indexes.findIndex((index) => index.name === expectedOldName);
+		if (currentOldPos >= 0) {
+			table.indexes[currentOldPos] = replacement;
+		} else {
+			table.indexes.push(replacement);
+		}
+	}
 }
 
 function dropIndexSync(kit: KitDatabase, tableName: string, indexName: string): void {

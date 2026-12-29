@@ -398,6 +398,19 @@ fn is_lock_contention(err: &mongreldb_core::MongrelError) -> bool {
     matches!(err, mongreldb_core::MongrelError::DatabaseLocked { .. })
 }
 
+#[derive(Debug, Clone)]
+enum PendingIndexJobAction {
+    Create,
+    Replace { expected_old_name: String },
+}
+
+#[derive(Debug, Clone)]
+struct PendingIndexJob {
+    table_name: String,
+    action: PendingIndexJobAction,
+    index: KitIndex,
+}
+
 /// A kit database handle.
 ///
 /// Wraps a MongrelDB core database and a kit schema, providing table metadata
@@ -416,6 +429,7 @@ pub struct Database {
     /// created in `Database::create` are visible to it.
     pub(crate) session: parking_lot::RwLock<Option<Arc<mongreldb_query::MongrelSession>>>,
     sequence_lock: parking_lot::Mutex<()>,
+    pending_index_jobs: parking_lot::Mutex<HashMap<u64, PendingIndexJob>>,
 }
 
 impl Database {
@@ -433,6 +447,7 @@ impl Database {
             default_providers: HashMap::new(),
             session: parking_lot::RwLock::new(None),
             sequence_lock: parking_lot::Mutex::new(()),
+            pending_index_jobs: parking_lot::Mutex::new(HashMap::new()),
         };
         db.reconcile_schema_indexes()?;
         Ok(db)
@@ -459,6 +474,7 @@ impl Database {
             default_providers: HashMap::new(),
             session: parking_lot::RwLock::new(None),
             sequence_lock: parking_lot::Mutex::new(()),
+            pending_index_jobs: parking_lot::Mutex::new(HashMap::new()),
         };
         db.reconcile_schema_indexes()?;
         Ok(db)
@@ -477,6 +493,7 @@ impl Database {
             default_providers: HashMap::new(),
             session: parking_lot::RwLock::new(None),
             sequence_lock: parking_lot::Mutex::new(()),
+            pending_index_jobs: parking_lot::Mutex::new(HashMap::new()),
         };
         db.reconcile_schema_indexes()?;
         Ok(db)
@@ -503,6 +520,7 @@ impl Database {
             default_providers: HashMap::new(),
             session: parking_lot::RwLock::new(None),
             sequence_lock: parking_lot::Mutex::new(()),
+            pending_index_jobs: parking_lot::Mutex::new(HashMap::new()),
         };
         db.reconcile_schema_indexes()?;
         Ok(db)
@@ -526,6 +544,7 @@ impl Database {
             default_providers: HashMap::new(),
             session: parking_lot::RwLock::new(None),
             sequence_lock: parking_lot::Mutex::new(()),
+            pending_index_jobs: parking_lot::Mutex::new(HashMap::new()),
         };
         db.reconcile_schema_indexes()?;
         Ok(db)
@@ -556,6 +575,7 @@ impl Database {
             default_providers: HashMap::new(),
             session: parking_lot::RwLock::new(None),
             sequence_lock: parking_lot::Mutex::new(()),
+            pending_index_jobs: parking_lot::Mutex::new(HashMap::new()),
         };
         db.reconcile_schema_indexes()?;
         Ok(db)
@@ -584,6 +604,7 @@ impl Database {
             default_providers: HashMap::new(),
             session: parking_lot::RwLock::new(None),
             sequence_lock: parking_lot::Mutex::new(()),
+            pending_index_jobs: parking_lot::Mutex::new(HashMap::new()),
         };
         db.reconcile_schema_indexes()?;
         Ok(db)
@@ -611,6 +632,7 @@ impl Database {
             default_providers: HashMap::new(),
             session: parking_lot::RwLock::new(None),
             sequence_lock: parking_lot::Mutex::new(()),
+            pending_index_jobs: parking_lot::Mutex::new(HashMap::new()),
         };
         db.reconcile_schema_indexes()?;
         Ok(db)
@@ -645,6 +667,7 @@ impl Database {
             default_providers: HashMap::new(),
             session: parking_lot::RwLock::new(None),
             sequence_lock: parking_lot::Mutex::new(()),
+            pending_index_jobs: parking_lot::Mutex::new(HashMap::new()),
         };
         db.reconcile_schema_indexes()?;
         Ok(db)
@@ -671,6 +694,7 @@ impl Database {
             default_providers: HashMap::new(),
             session: parking_lot::RwLock::new(None),
             sequence_lock: parking_lot::Mutex::new(()),
+            pending_index_jobs: parking_lot::Mutex::new(HashMap::new()),
         };
         db.reconcile_schema_indexes()?;
         Ok(db)
@@ -699,6 +723,7 @@ impl Database {
             default_providers: HashMap::new(),
             session: parking_lot::RwLock::new(None),
             sequence_lock: parking_lot::Mutex::new(()),
+            pending_index_jobs: parking_lot::Mutex::new(HashMap::new()),
         };
         db.reconcile_schema_indexes()?;
         Ok(db)
@@ -733,6 +758,7 @@ impl Database {
             default_providers: HashMap::new(),
             session: parking_lot::RwLock::new(None),
             sequence_lock: parking_lot::Mutex::new(()),
+            pending_index_jobs: parking_lot::Mutex::new(HashMap::new()),
         };
         db.reconcile_schema_indexes()?;
         Ok(db)
@@ -828,31 +854,74 @@ impl Database {
 
     /// Persist and asynchronously build one secondary index.
     ///
-    /// Online engine jobs publish one physical single-column index. Kit
-    /// multi-column declarations therefore are not accepted by this API.
+    /// Online engine jobs publish one physical single-column non-unique index.
+    /// Kit multi-column and unique declarations therefore are not accepted by
+    /// this API.
     pub fn start_create_index(&self, table: &str, index: &KitIndex) -> Result<u64> {
+        if index.unique {
+            return Err(KitError::Validation(
+                "online index jobs do not manage unique constraints; use an AddIndex migration instead"
+                    .into(),
+            ));
+        }
         let table_schema = self
             .kit_table(table)
             .ok_or_else(|| KitError::Validation(format!("table {table:?} not found")))?;
+        if table_schema
+            .indexes
+            .iter()
+            .any(|existing| existing.name == index.name)
+        {
+            return Err(KitError::Validation(format!(
+                "index {:?} already exists on table {table:?}",
+                index.name
+            )));
+        }
         let definition = one_core_index(&table_schema, index)?;
-        self.inner
+        let job_id = self
+            .inner
             .start_create_index(table, definition)
-            .map_err(KitError::from)
+            .map_err(KitError::from)?;
+        self.pending_index_jobs.lock().insert(
+            job_id,
+            PendingIndexJob {
+                table_name: table.to_string(),
+                action: PendingIndexJobAction::Create,
+                index: index.clone(),
+            },
+        );
+        Ok(job_id)
     }
 
     /// Persist and asynchronously replace one secondary index.
     ///
     /// `expected_old_name` is the logical Kit index name. The full old
-    /// physical name is resolved from the loaded Kit schema.
+    /// physical name is resolved from the loaded Kit schema. Both the existing
+    /// and replacement indexes must be single-column and non-unique.
     pub fn start_replace_index(
         &self,
         table: &str,
         expected_old_name: &str,
         replacement: &KitIndex,
     ) -> Result<u64> {
-        let table_schema = self
+        if replacement.unique {
+            return Err(KitError::Validation(
+                "online index replacement does not manage unique constraints".into(),
+            ));
+        }
+        let mut table_schema = self
             .kit_table(table)
             .ok_or_else(|| KitError::Validation(format!("table {table:?} not found")))?;
+        if !table_schema
+            .indexes
+            .iter()
+            .any(|index| index.name == expected_old_name)
+        {
+            self.reconcile_schema_indexes()?;
+            table_schema = self
+                .kit_table(table)
+                .ok_or_else(|| KitError::Validation(format!("table {table:?} not found")))?;
+        }
         let old = table_schema
             .indexes
             .iter()
@@ -862,11 +931,52 @@ impl Database {
                     "index {expected_old_name:?} not found on table {table:?}"
                 ))
             })?;
+        if old.unique {
+            return Err(KitError::Validation(
+                "online index replacement does not manage unique constraints".into(),
+            ));
+        }
+        if old.columns.len() != 1 {
+            return Err(KitError::Validation(format!(
+                "online index replacement requires a single-column existing index; index {:?} has {} columns",
+                old.name,
+                old.columns.len()
+            )));
+        }
+        if replacement.name != expected_old_name
+            && table_schema
+                .indexes
+                .iter()
+                .any(|existing| existing.name == replacement.name)
+        {
+            return Err(KitError::Validation(format!(
+                "index {:?} already exists on table {table:?}",
+                replacement.name
+            )));
+        }
         let old_physical = self.resolve_physical_index_name(table, &table_schema, old)?;
-        let definition = one_core_index(&table_schema, replacement)?;
-        self.inner
+        let mut definition = one_core_index(&table_schema, replacement)?;
+        if old_physical == old.name
+            && replacement.name == old.name
+            && replacement.columns == old.columns
+        {
+            definition.name = old.name.clone();
+        }
+        let job_id = self
+            .inner
             .start_replace_index(table, &old_physical, definition)
-            .map_err(KitError::from)
+            .map_err(KitError::from)?;
+        self.pending_index_jobs.lock().insert(
+            job_id,
+            PendingIndexJob {
+                table_name: table.to_string(),
+                action: PendingIndexJobAction::Replace {
+                    expected_old_name: expected_old_name.to_string(),
+                },
+                index: replacement.clone(),
+            },
+        );
+        Ok(job_id)
     }
 
     /// Resume a durable pending or crash-paused index build.
@@ -897,8 +1007,14 @@ impl Database {
                 "job {job_id} is not an index build"
             )));
         }
-        if record.state == mongreldb_core::JobState::Succeeded {
-            self.reconcile_schema_indexes()?;
+        match record.state {
+            mongreldb_core::JobState::Succeeded => {
+                self.reconcile_schema_indexes_for_job(Some(job_id))?;
+            }
+            mongreldb_core::JobState::Failed => {
+                self.pending_index_jobs.lock().remove(&job_id);
+            }
+            _ => {}
         }
         Ok(record)
     }
@@ -915,8 +1031,14 @@ impl Database {
             .wait_terminal(job_id, timeout)
             .map_err(mongreldb_core::MongrelError::from)
             .map_err(KitError::from)?;
-        if record.state == mongreldb_core::JobState::Succeeded {
-            self.reconcile_schema_indexes()?;
+        match record.state {
+            mongreldb_core::JobState::Succeeded => {
+                self.reconcile_schema_indexes_for_job(Some(job_id))?;
+            }
+            mongreldb_core::JobState::Failed => {
+                self.pending_index_jobs.lock().remove(&job_id);
+            }
+            _ => {}
         }
         Ok(record)
     }
@@ -1083,11 +1205,18 @@ impl Database {
     }
 
     /// Look up a table definition by name.
+    ///
+    /// Returns an owned snapshot because `Database` reconciles online index
+    /// metadata under an internal lock through `&self`.
     pub fn table(&self, name: &str) -> Option<KitTable> {
         self.kit_table(name)
     }
 
-    /// Return the currently loaded schema.
+    /// Return a snapshot of the currently loaded schema.
+    ///
+    /// Returns an owned [`KitSchema`] (rather than `&KitSchema`) so online
+    /// index jobs can reconcile live schema metadata through `&self`. Callers
+    /// needing a borrowed reference can bind `let schema = db.schema();`.
     pub fn schema(&self) -> KitSchema {
         self.schema.read().clone()
     }
@@ -2314,9 +2443,14 @@ impl Database {
         table_schema: &KitTable,
         index: &KitIndex,
     ) -> Result<String> {
-        let column = index.columns.first().ok_or_else(|| {
-            KitError::Validation(format!("index {:?} has no columns", index.name))
-        })?;
+        if index.columns.len() != 1 {
+            return Err(KitError::Validation(format!(
+                "online index jobs require exactly one column; index {:?} has {}",
+                index.name,
+                index.columns.len()
+            )));
+        }
+        let column = &index.columns[0];
         let logical_physical = format!("{}_{}", index.name, column);
         let handle = self.inner.table(table).map_err(KitError::from)?;
         let names: Vec<String> = handle
@@ -2337,45 +2471,219 @@ impl Database {
     }
 
     fn reconcile_schema_indexes(&self) -> Result<()> {
-        let mut schema = self.schema.write();
+        self.reconcile_schema_indexes_for_job(None)
+    }
+
+    fn reconcile_schema_indexes_for_job(&self, job_id: Option<u64>) -> Result<()> {
+        let pending = job_id.and_then(|id| self.pending_index_jobs.lock().get(&id).cloned());
+        let mut schema_guard = self.schema.write();
+        let mut next_schema = schema_guard.clone();
         let mut changed = false;
-        for table in &mut schema.tables {
+
+        for table in &mut next_schema.tables {
             if table.name.starts_with("__kit_") {
                 continue;
             }
             let Ok(handle) = self.inner.table(&table.name) else {
                 continue;
             };
-            let core_schema = handle.lock().schema().clone();
-            for idx in &core_schema.indexes {
-                let Some(column) = core_schema
-                    .columns
-                    .iter()
-                    .find(|column| column.id == idx.column_id)
-                else {
-                    continue;
-                };
-                let recovered = kit_index_from_core(idx, column.name.clone());
-                if let Some(existing) = table
-                    .indexes
-                    .iter_mut()
-                    .find(|index| index.name == recovered.name || index.name == idx.name)
-                {
-                    if existing != &recovered {
-                        *existing = recovered;
-                        changed = true;
+            let mut candidate_indexes = table.indexes.clone();
+            if let Some(job) = pending.as_ref().filter(|job| job.table_name == table.name) {
+                match &job.action {
+                    PendingIndexJobAction::Create => {
+                        if !candidate_indexes.iter().any(|i| i.name == job.index.name) {
+                            candidate_indexes.push(job.index.clone());
+                        }
                     }
-                } else {
-                    table.indexes.push(recovered);
-                    changed = true;
+                    PendingIndexJobAction::Replace { expected_old_name } => {
+                        if let Some(old_pos) = candidate_indexes
+                            .iter()
+                            .position(|i| i.name == *expected_old_name)
+                        {
+                            candidate_indexes[old_pos] = job.index.clone();
+                        } else if let Some(pos) = candidate_indexes
+                            .iter()
+                            .position(|i| i.name == job.index.name)
+                        {
+                            candidate_indexes[pos] = job.index.clone();
+                        } else {
+                            candidate_indexes.push(job.index.clone());
+                        }
+                    }
                 }
             }
+
+            let core_schema = handle.lock().schema().clone();
+            let col_names: HashMap<u16, String> = core_schema
+                .columns
+                .iter()
+                .map(|c| (c.id, c.name.clone()))
+                .collect();
+            let mut auto_backing: std::collections::HashSet<(String, String)> = table
+                .unique_constraints
+                .iter()
+                .flat_map(|uq| {
+                    uq.columns
+                        .iter()
+                        .map(move |col| (format!("uq_{}_{}", uq.name, col), col.clone()))
+                })
+                .collect();
+            for pk in &table.primary_key {
+                auto_backing.insert((format!("pk_{pk}"), pk.clone()));
+            }
+            for fk in &table.foreign_keys {
+                for col in &fk.columns {
+                    auto_backing.insert((format!("fk_{}_{}", fk.name, col), col.clone()));
+                }
+            }
+            let physical: Vec<(&mongreldb_core::schema::IndexDef, String)> = core_schema
+                .indexes
+                .iter()
+                .filter_map(|idx| {
+                    let col_name = col_names.get(&idx.column_id)?.clone();
+                    if idx.kind == mongreldb_core::schema::IndexKind::Bitmap
+                        && auto_backing.contains(&(idx.name.clone(), col_name.clone()))
+                        && !candidate_indexes.iter().any(|i| {
+                            i.name == idx.name || format!("{}_{}", i.name, col_name) == idx.name
+                        })
+                    {
+                        return None;
+                    }
+                    Some((idx, col_name))
+                })
+                .collect();
+            let mut matched = vec![false; physical.len()];
+            let mut next_indexes: Vec<KitIndex> = Vec::with_capacity(candidate_indexes.len());
+
+            for existing in &candidate_indexes {
+                let mut surviving_columns = Vec::new();
+                let mut prototype: Option<KitIndex> = None;
+                for (col_idx, col_name) in existing.columns.iter().enumerate() {
+                    let expected_physical = format!("{}_{}", existing.name, col_name);
+                    let candidate = physical
+                        .iter()
+                        .enumerate()
+                        .find(|(i, (idx, pcol))| {
+                            !matched[*i] && pcol == col_name && idx.name == expected_physical
+                        })
+                        .or_else(|| {
+                            if existing.columns.len() == 1 || col_idx == 0 {
+                                physical.iter().enumerate().find(|(i, (idx, pcol))| {
+                                    !matched[*i] && pcol == col_name && idx.name == existing.name
+                                })
+                            } else {
+                                None
+                            }
+                        });
+                    if let Some((pos, (idx, _))) = candidate {
+                        let recovered = kit_index_from_core(idx, col_name.clone());
+                        if let Some(proto) = &prototype {
+                            if !same_index_semantics(proto, &recovered) {
+                                // This column's physical index diverged in kind/options from the
+                                // rest of the logical group; leave it for standalone recovery.
+                                continue;
+                            }
+                        } else {
+                            prototype = Some(recovered);
+                        }
+                        matched[pos] = true;
+                        surviving_columns.push(col_name.clone());
+                    }
+                }
+                if let Some(mut updated) = prototype {
+                    updated.name = existing.name.clone();
+                    updated.columns = surviving_columns;
+                    updated.unique = existing.unique;
+                    next_indexes.push(updated);
+                }
+            }
+
+            for (i, (idx, col_name)) in physical.iter().enumerate() {
+                if matched[i] {
+                    continue;
+                }
+                let recovered = kit_index_from_core(idx, col_name.clone());
+                if let Some(group) = next_indexes.iter_mut().find(|existing| {
+                    !existing.unique
+                        && existing.name == recovered.name
+                        && !existing.columns.iter().any(|c| c == col_name)
+                        && same_index_semantics(existing, &recovered)
+                }) {
+                    group.columns.push(col_name.clone());
+                } else if next_indexes
+                    .iter()
+                    .any(|existing| existing.name == recovered.name)
+                {
+                    let mut disambiguated = recovered;
+                    disambiguated.name = idx.name.clone();
+                    next_indexes.push(disambiguated);
+                } else {
+                    next_indexes.push(recovered);
+                }
+            }
+
+            if table.indexes != next_indexes {
+                table.indexes = next_indexes;
+                changed = true;
+            }
         }
+
+        // Persist durably BEFORE committing in-memory schema updates or clearing
+        // pending job state so a failed write remains retryable.
         if changed {
-            store_schema(&self.root, &schema)?;
+            store_schema(&self.root, &next_schema)?;
+            *schema_guard = next_schema;
+        }
+        if let Some(id) = job_id {
+            if pending.is_some() {
+                self.pending_index_jobs.lock().remove(&id);
+            }
         }
         Ok(())
     }
+}
+
+fn canonical_f32_equal(a: f32, b: f32) -> bool {
+    if !a.is_finite() || !b.is_finite() {
+        return false;
+    }
+    let norm = |v: f32| {
+        if v == 0.0 {
+            0.0_f32.to_bits()
+        } else {
+            v.to_bits()
+        }
+    };
+    norm(a) == norm(b)
+}
+
+fn same_index_semantics(a: &KitIndex, b: &KitIndex) -> bool {
+    a.kind == b.kind
+        && a.predicate == b.predicate
+        && a.ann_quantization == b.ann_quantization
+        && a.ann_algorithm == b.ann_algorithm
+        && a.ann_m == b.ann_m
+        && a.ann_ef_construction == b.ann_ef_construction
+        && a.ann_ef_search == b.ann_ef_search
+        && a.ann_diskann_r == b.ann_diskann_r
+        && a.ann_diskann_l == b.ann_diskann_l
+        && a.ann_diskann_beam_width == b.ann_diskann_beam_width
+        && a.ann_diskann_alpha == b.ann_diskann_alpha
+        && a.ann_ivf_nlist == b.ann_ivf_nlist
+        && a.ann_ivf_nprobe == b.ann_ivf_nprobe
+        && a.ann_ivf_training_samples == b.ann_ivf_training_samples
+        && a.ann_pq_training_samples == b.ann_pq_training_samples
+        && a.ann_pq_seed == b.ann_pq_seed
+        && a.ann_pq_rerank_factor == b.ann_pq_rerank_factor
+        && a.minhash_permutations == b.minhash_permutations
+        && a.minhash_bands == b.minhash_bands
+        && a.learned_range_epsilon == b.learned_range_epsilon
+        && (a.kind != KitIndexKind::Bm25
+            || (canonical_f32_equal(a.bm25_k1.unwrap_or(1.2), b.bm25_k1.unwrap_or(1.2))
+                && canonical_f32_equal(a.bm25_b.unwrap_or(0.75), b.bm25_b.unwrap_or(0.75))
+                && a.bm25_lowercase.unwrap_or(true) == b.bm25_lowercase.unwrap_or(true)
+                && a.bm25_stopwords.unwrap_or(true) == b.bm25_stopwords.unwrap_or(true)
+                && a.bm25_stemming.unwrap_or(true) == b.bm25_stemming.unwrap_or(true)))
 }
 
 fn one_core_index(table: &KitTable, index: &KitIndex) -> Result<mongreldb_core::IndexDef> {
@@ -2494,9 +2802,33 @@ pub(crate) fn load_schema(path: &Path) -> Result<KitSchema> {
 }
 
 pub(crate) fn store_schema(path: &Path, schema: &KitSchema) -> Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let file = path.join(SCHEMA_FILE);
     let json = serde_json::to_string_pretty(schema)?;
-    std::fs::write(&file, json)?;
+    let tmp_name = format!(
+        ".{SCHEMA_FILE}.tmp.{}.{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let tmp_path = path.join(tmp_name);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut handle = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        handle.write_all(json.as_bytes())?;
+        handle.sync_all()?;
+        drop(handle);
+        std::fs::rename(&tmp_path, &file)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     Ok(())
 }
 

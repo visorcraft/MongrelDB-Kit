@@ -3,6 +3,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { KitDatabase } from './db.js';
+import { addIndex } from './migrate.js';
+import { encodeUniqueKey, KIT_KEY_VERSION } from './keys.js';
 import { Schema, table, int, text, bool, real, json, embedding, index } from './schema.js';
 import { eq, gt, gte } from './query.js';
 import { procedure } from './procedure.js';
@@ -69,6 +71,706 @@ describe('KitDatabase', () => {
 				bm25K1: 1.5,
 				bm25B: 0.5
 			});
+		} finally {
+			db.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('rejects incompatible existing physical index when reopening with BM25 declaration', () => {
+		const bitmapSchema = table('docs', {
+			columns: [int('id', { primaryKey: true }), text('body')],
+			primaryKey: 'id',
+			indexes: [index(['body'], { name: 'idx_docs_body' })]
+		});
+		const bm25Schema = table('docs', {
+			columns: [int('id', { primaryKey: true }), text('body')],
+			primaryKey: 'id',
+			indexes: [index(['body'], { name: 'idx_docs_body', bm25: true })]
+		});
+		const dir = makeTempDir();
+		const first = KitDatabase.openSync(dir, new Schema([bitmapSchema]));
+		first.close();
+		try {
+			expect(() => KitDatabase.openSync(dir, new Schema([bm25Schema]))).toThrow(/incompatible/i);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('rejects changed BM25 options on an existing physical index', () => {
+		const v1 = table('docs', {
+			columns: [int('id', { primaryKey: true }), text('body')],
+			primaryKey: 'id',
+			indexes: [index(['body'], { name: 'idx_docs_body', bm25: true, bm25K1: 1.2, bm25Lowercase: true })]
+		});
+		const v2 = table('docs', {
+			columns: [int('id', { primaryKey: true }), text('body')],
+			primaryKey: 'id',
+			indexes: [index(['body'], { name: 'idx_docs_body', bm25: true, bm25K1: 1.8, bm25Lowercase: false })]
+		});
+		const dir = makeTempDir();
+		const first = KitDatabase.openSync(dir, new Schema([v1]));
+		first.close();
+		try {
+			expect(() => KitDatabase.openSync(dir, new Schema([v2]))).toThrow(/incompatible/i);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('creates multi-column and unique BM25 declarations when reopening an existing table', () => {
+		const bare = table('docs', {
+			columns: [int('id', { primaryKey: true }), text('title'), text('body'), text('slug')],
+			primaryKey: 'id'
+		});
+		const indexed = table('docs', {
+			columns: [int('id', { primaryKey: true }), text('title'), text('body'), text('slug')],
+			primaryKey: 'id',
+			indexes: [
+				index(['title', 'body'], { name: 'idx_docs_text', bm25: true }),
+				index(['slug'], { name: 'idx_docs_slug', unique: true, bm25: true })
+			]
+		});
+		const dir = makeTempDir();
+		const first = KitDatabase.openSync(dir, new Schema([bare]));
+		first
+			.insertInto(bare)
+			.values({ id: 1n, title: 'portfolio alert', body: 'earnings losses', slug: 'doc-1' })
+			.executeSync();
+		first.close();
+		const db = KitDatabase.openSync(dir, new Schema([indexed]));
+		try {
+			const titleHits = db.search('docs', {
+				retrievers: [{ kind: 'bm25', column: 'title', k: 2, query: 'portfolio' }],
+				limit: 2
+			});
+			const bodyHits = db.search('docs', {
+				retrievers: [{ kind: 'bm25', column: 'body', k: 2, query: 'earnings' }],
+				limit: 2
+			});
+			const slugHits = db.search('docs', {
+				retrievers: [{ kind: 'bm25', column: 'slug', k: 2, query: 'doc' }],
+				limit: 2
+			});
+			expect(titleHits).toHaveLength(1);
+			expect(bodyHits).toHaveLength(1);
+			expect(slugHits).toHaveLength(1);
+			const textIdx = db.schema.table('docs').indexes.find((i) => i.name === 'idx_docs_text');
+			const slugIdx = db.schema.table('docs').indexes.find((i) => i.name === 'idx_docs_slug');
+			expect(textIdx?.columns).toEqual(['title', 'body']);
+			expect(slugIdx?.unique).toBe(true);
+			// Backfilled unique guard rejects a duplicate of the pre-existing row.
+			expect(() =>
+				db
+					.insertInto(indexed)
+					.values({ id: 2n, title: 'other', body: 'other', slug: 'doc-1' })
+					.executeSync()
+			).toThrow(/duplicate|unique/i);
+		} finally {
+			db.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('rejects declaring a unique BM25 index on reopen when existing rows already have duplicates', () => {
+		const bare = table('docs', {
+			columns: [int('id', { primaryKey: true }), text('slug')],
+			primaryKey: 'id'
+		});
+		const uniqueBm25 = table('docs', {
+			columns: [int('id', { primaryKey: true }), text('slug')],
+			primaryKey: 'id',
+			indexes: [index(['slug'], { name: 'idx_docs_slug', unique: true, bm25: true })]
+		});
+		const dir = makeTempDir();
+		const first = KitDatabase.openSync(dir, new Schema([bare]));
+		first.insertInto(bare).values({ id: 1n, slug: 'dup-slug' }).executeSync();
+		first.insertInto(bare).values({ id: 2n, slug: 'dup-slug' }).executeSync();
+		first.close();
+		try {
+			expect(() => KitDatabase.openSync(dir, new Schema([uniqueBm25]))).toThrow(/duplicate|unique/i);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('accepts recovered physical index names without duplicate suffixes and replaces them cleanly', async () => {
+		const initial = table('docs', {
+			columns: [int('id', { primaryKey: true }), text('body')],
+			primaryKey: 'id',
+			indexes: [index(['body'], { name: 'idx_body', bm25: true, bm25K1: 1.2 })]
+		});
+		// Simulate caller passing the recovered physical name `idx_body_body`.
+		const recovered = table('docs', {
+			columns: [int('id', { primaryKey: true }), text('body')],
+			primaryKey: 'id',
+			indexes: [index(['body'], { name: 'idx_body_body', bm25: true, bm25K1: 1.2 })]
+		});
+		const dir = makeTempDir();
+		const first = KitDatabase.openSync(dir, new Schema([initial]));
+		first.insertInto(initial).values({ id: 1n, body: 'portfolio losses' }).executeSync();
+		first.close();
+
+		const db = KitDatabase.openSync(dir, new Schema([recovered]));
+		try {
+			// In-place replacement keeps physical name `idx_body_body` without double-suffixing.
+			const inPlace = index(['body'], { name: 'idx_body_body', bm25: true, bm25K1: 1.4, bm25B: 0.6 });
+			const inPlaceJob = db.startReplaceIndex('docs', 'idx_body_body', inPlace);
+			expect((await db.waitIndexBuild(inPlaceJob, 60_000)).state).toBe('succeeded');
+			expect(db.nativeDb.tableIndexSpecs?.('docs').map((i) => i.name)).toContain('idx_body_body');
+			expect(db.nativeDb.tableIndexSpecs?.('docs').map((i) => i.name)).not.toContain('idx_body_body_body');
+
+			const replacement = index(['body'], { name: 'idx_body_v2', bm25: true, bm25K1: 1.7, bm25B: 0.5 });
+			const jobId = db.startReplaceIndex('docs', 'idx_body_body', replacement);
+			const job = await db.waitIndexBuild(jobId, 60_000);
+			expect(job.state).toBe('succeeded');
+			expect(db.schema.table('docs').indexes.map((i) => i.name)).toEqual(['idx_body_v2']);
+			expect(db.schema.table('docs').indexes[0]?.bm25K1).toBeCloseTo(1.7, 4);
+		} finally {
+			db.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('reconciles schema and catalog after online startCreateIndex so startReplaceIndex finds it', async () => {
+		const bare = table('docs', {
+			columns: [int('id', { primaryKey: true }), text('body')],
+			primaryKey: 'id'
+		});
+		const dir = makeTempDir();
+		const db = KitDatabase.openSync(dir, new Schema([bare]));
+		try {
+			const latestCatalogIndexes = () => {
+				const rows = db.nativeDb.table('__kit_schema_catalog').query([]);
+				const last = rows[rows.length - 1]!;
+				const json = last.cells.find((c) => c.columnId === 2)?.text ?? '[]';
+				const parsed = JSON.parse(json) as Array<{ name: string; indexes: Array<{ name: string; bm25K1?: number }> }>;
+				return parsed.find((t) => t.name === 'docs')?.indexes ?? [];
+			};
+
+			db.insertInto(bare).values({ id: 1n, body: 'portfolio losses after earnings' }).executeSync();
+			const createJob = db.startCreateIndex(
+				'docs',
+				index(['body'], { name: 'idx_online_bm25', bm25: true, bm25K1: 1.3 })
+			);
+			const created = await db.waitIndexBuild(createJob, 60_000);
+			expect(created.state).toBe('succeeded');
+			expect(db.schema.table('docs').indexes.map((i) => i.name)).toEqual(['idx_online_bm25']);
+			expect(latestCatalogIndexes().map((i) => i.name)).toEqual(['idx_online_bm25']);
+
+			const replaceJob = db.startReplaceIndex(
+				'docs',
+				'idx_online_bm25',
+				index(['body'], { name: 'idx_online_bm25_v2', bm25: true, bm25K1: 1.8 })
+			);
+			const replaced = await db.waitIndexBuild(replaceJob, 60_000);
+			expect(replaced.state).toBe('succeeded');
+			expect(db.schema.table('docs').indexes.map((i) => i.name)).toEqual(['idx_online_bm25_v2']);
+			expect(db.schema.table('docs').indexes[0]?.bm25K1).toBeCloseTo(1.8, 4);
+			expect(latestCatalogIndexes().map((i) => i.name)).toEqual(['idx_online_bm25_v2']);
+			expect(latestCatalogIndexes()[0]?.bm25K1).toBeCloseTo(1.8, 4);
+		} finally {
+			db.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('fails closed immediately without calling startCreateIndex or writing catalog when native tableIndexSpecs is absent', () => {
+		const docs = table('docs', {
+			columns: [int('id', { primaryKey: true }), text('body')],
+			primaryKey: 'id',
+			indexes: [index(['body'], { name: 'idx_docs_body', bm25: true })]
+		});
+		const events: string[] = [];
+		const mockDb = {
+			tableNames: () => ['__kit_schema_catalog', '__kit_migrations', '__kit_unique_keys', '__kit_row_guards', '__kit_sequences', 'docs'],
+			tableColumnSpecs: (name: string) =>
+				name === 'docs'
+					? [
+							{ id: 1, name: 'id', ty: 1, primaryKey: true, nullable: false },
+							{ id: 2, name: 'body', ty: 3, primaryKey: false, nullable: false }
+						]
+					: [],
+			createTable: () => {},
+			startCreateIndex: () => {
+				events.push('startCreateIndex');
+				return 1n;
+			},
+			indexJob: () => ({ jobId: 1n, state: 'succeeded', progress: 1, done: 1n, total: 1n }),
+			table: (name: string) => ({
+				query: () => [],
+				put: () => {
+					events.push(`put:${name}`);
+					return { rowId: 1n };
+				},
+				commit: () => {
+					events.push(`commit:${name}`);
+					return 1n;
+				}
+			})
+		};
+		const initialize = (KitDatabase as unknown as { initialize: (db: unknown, schema: Schema) => KitDatabase }).initialize;
+		expect(() => initialize(mockDb, new Schema([docs]))).toThrow(/tableIndexSpecs/i);
+		expect(events).toEqual([]);
+	});
+
+	it('preserves existing unique guards for RLS-hidden rows and rejects duplicates against them', () => {
+		const docs = table('docs', {
+			columns: [int('id', { primaryKey: true }), text('slug')],
+			primaryKey: 'id',
+			indexes: [index(['slug'], { name: 'idx_slug', unique: true, bm25: true })]
+		});
+		const makeMock = (visibleSlug: string) => {
+			const deleted: bigint[] = [];
+			const inserted: string[] = [];
+			// Existing guard for RLS-hidden row id=2 with slug='hidden-slug'
+			const hiddenGuard = {
+				rowId: 99n,
+				cells: [
+					{ columnId: 1, text: encodeUniqueKey(KIT_KEY_VERSION, 'idx_slug', ['hidden-slug']) },
+					{ columnId: 2, text: 'idx_slug' },
+					{ columnId: 3, text: 'docs' },
+					{ columnId: 4, text: 'i:2' },
+					{ columnId: 5, text: '2026-01-01T00:00:00.000Z' }
+				]
+			};
+			const mockDb = {
+				tableNames: () => [
+					'__kit_schema_catalog',
+					'__kit_migrations',
+					'__kit_unique_keys',
+					'__kit_row_guards',
+					'__kit_sequences',
+					'docs'
+				],
+				tableColumnSpecs: (name: string) =>
+					name === 'docs'
+						? [
+								{ id: 1, name: 'id', ty: 1, primaryKey: true, nullable: false },
+								{ id: 2, name: 'slug', ty: 3, primaryKey: false, nullable: false }
+							]
+						: [],
+				tableIndexSpecs: () => [{ name: 'idx_slug_slug', columnId: 2, kind: 6 }],
+				createTable: () => {},
+				begin: () => ({
+					put: (_tbl: string, cells: Array<{ columnId: number; text?: string }>) => {
+						const key = cells.find((c) => c.columnId === 1)?.text;
+						if (key) inserted.push(key);
+					},
+					delete: (_tbl: string, rowId: bigint) => deleted.push(rowId),
+					commit: () => 1n,
+					rollback: () => {}
+				}),
+				table: (name: string) => ({
+					query: () =>
+						name === 'docs'
+							? [
+									{
+										rowId: 1n,
+										cells: [
+											{ columnId: 1, int64: 1n },
+											{ columnId: 2, text: visibleSlug }
+										]
+									}
+								]
+							: name === '__kit_unique_keys'
+								? [hiddenGuard]
+								: [],
+					put: () => ({ rowId: 1n }),
+					commit: () => 1n
+				})
+			};
+			return { mockDb, deleted, inserted };
+		};
+
+		const initialize = (KitDatabase as unknown as { initialize: (db: unknown, schema: Schema) => KitDatabase }).initialize;
+		// Visible row has distinct slug: hidden row's guard (rowId 99n) must NOT be deleted!
+		const ok = makeMock('visible-slug');
+		initialize(ok.mockDb, new Schema([docs]));
+		expect(ok.deleted).toEqual([]);
+		expect(ok.inserted).toHaveLength(1);
+
+		// Visible row collides with hidden row's guard: must fail closed with KitDuplicateError!
+		const dup = makeMock('hidden-slug');
+		expect(() => initialize(dup.mockDb, new Schema([docs]))).toThrow(/duplicate|unique/i);
+		expect(dup.deleted).toEqual([]);
+	});
+
+	it('preserves 64-bit PQ default seed across reopen and validates PQ option drift', () => {
+		const pqTable = table('vecs', {
+			columns: [int('id', { primaryKey: true }), embedding('vec', 4)],
+			primaryKey: 'id',
+			indexes: [
+				index(['vec'], {
+					name: 'idx_vec_pq',
+					ann: true,
+					annQuantization: 'product',
+					annPqNumSubvectors: 2
+				})
+			]
+		});
+		const dir = makeTempDir();
+		const first = KitDatabase.openSync(dir, new Schema([pqTable]));
+		first.close();
+		try {
+			// Default seed 0x9E3779B97F4A7C15 (> MAX_SAFE_INTEGER) must survive reopen cleanly.
+			const reopened = KitDatabase.openSync(dir, new Schema([pqTable]));
+			expect(reopened.schema.table('vecs').indexes[0]?.annPqSeed).toBe(0x9e3779b97f4a7c15n);
+			reopened.close();
+
+			// Non-default rerankFactor mismatch must be rejected even when physical uses default 5.
+			const drifted = table('vecs', {
+				columns: [int('id', { primaryKey: true }), embedding('vec', 4)],
+				primaryKey: 'id',
+				indexes: [
+					index(['vec'], {
+						name: 'idx_vec_pq',
+						ann: true,
+						annQuantization: 'product',
+						annPqNumSubvectors: 2,
+						annPqRerankFactor: 9
+					})
+				]
+			});
+			expect(() => KitDatabase.openSync(dir, new Schema([drifted]))).toThrow(/incompatible/i);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('rejects reusing an existing logical index name in online startCreateIndex or startReplaceIndex', () => {
+		const docs = table('docs', {
+			columns: [int('id', { primaryKey: true }), text('title'), text('body')],
+			primaryKey: 'id',
+			indexes: [
+				index(['body'], { name: 'ix', unique: true, bm25: true }),
+				index(['title'], { name: 'other', bm25: true })
+			]
+		});
+		const dir = makeTempDir();
+		const db = KitDatabase.openSync(dir, new Schema([docs]));
+		try {
+			expect(() =>
+				db.startCreateIndex('docs', index(['title'], { name: 'ix', bm25: true }))
+			).toThrow(/already exists/i);
+			expect(() =>
+				db.startReplaceIndex('docs', 'other', index(['title'], { name: 'ix', bm25: true }))
+			).toThrow(/already exists/i);
+			expect(db.schema.table('docs').indexes.find((i) => i.name === 'ix')).toMatchObject({
+				columns: ['body'],
+				unique: true
+			});
+		} finally {
+			db.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('rejects unique indexes in online startCreateIndex and startReplaceIndex', () => {
+		const docs = table('docs', {
+			columns: [int('id', { primaryKey: true }), text('body'), text('slug')],
+			primaryKey: 'id',
+			indexes: [index(['slug'], { name: 'idx_slug', unique: true, bm25: true })]
+		});
+		const dir = makeTempDir();
+		const db = KitDatabase.openSync(dir, new Schema([docs]));
+		try {
+			expect(() =>
+				db.startCreateIndex('docs', index(['body'], { name: 'idx_body_u', unique: true, bm25: true }))
+			).toThrow(/unique/i);
+			expect(() =>
+				db.startReplaceIndex('docs', 'idx_slug', index(['slug'], { name: 'idx_slug_v2', bm25: true }))
+			).toThrow(/unique/i);
+		} finally {
+			db.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('does not commit unique guards if physical index build fails on reopen', () => {
+		const docs = table('docs', {
+			columns: [int('id', { primaryKey: true }), text('slug')],
+			primaryKey: 'id',
+			indexes: [index(['slug'], { name: 'idx_slug', unique: true, bm25: true })]
+		});
+		const events: string[] = [];
+		const mockDb = {
+			tableNames: () => [
+				'__kit_schema_catalog',
+				'__kit_migrations',
+				'__kit_unique_keys',
+				'__kit_row_guards',
+				'__kit_sequences',
+				'docs'
+			],
+			tableColumnSpecs: (name: string) =>
+				name === 'docs'
+					? [
+							{ id: 1, name: 'id', ty: 1, primaryKey: true, nullable: false },
+							{ id: 2, name: 'slug', ty: 3, primaryKey: false, nullable: false }
+						]
+					: [],
+			tableIndexSpecs: () => [],
+			createTable: () => {},
+			startCreateIndex: () => {
+				events.push('start_index');
+				return 1n;
+			},
+			indexJob: () => ({
+				jobId: 1n,
+				state: 'failed',
+				progress: 0,
+				done: 0n,
+				total: 0n,
+				error: 'simulated build failure'
+			}),
+			begin: () => ({
+				put: (tbl: string) => events.push(`txn_put:${tbl}`),
+				delete: (tbl: string) => events.push(`txn_delete:${tbl}`),
+				commit: () => {
+					events.push('txn_commit');
+					return 1n;
+				},
+				rollback: () => {}
+			}),
+			table: (name: string) => ({
+				query: () =>
+					name === 'docs'
+						? [
+								{
+									rowId: 1n,
+									cells: [
+										{ columnId: 1, int64: 1n },
+										{ columnId: 2, text: 'slug-1' }
+									]
+								}
+							]
+						: [],
+				put: () => {
+					events.push(`put:${name}`);
+					return { rowId: 1n };
+				},
+				commit: () => {
+					events.push(`commit:${name}`);
+					return 1n;
+				}
+			})
+		};
+		const initialize = (KitDatabase as unknown as { initialize: (db: unknown, schema: Schema) => KitDatabase }).initialize;
+		expect(() => initialize(mockDb, new Schema([docs]))).toThrow(/simulated build failure/i);
+		expect(events).toEqual(['start_index']);
+	});
+
+	it('keeps online job retryable when schema catalog persistence fails', async () => {
+		const bare = table('docs', {
+			columns: [int('id', { primaryKey: true }), text('body')],
+			primaryKey: 'id'
+		});
+		let failCatalogCommit = false;
+		let catalogWrites = 0;
+		const physical: Array<{ name: string; columnId: number; kind: number; bm25K1?: number }> = [];
+		const mockDb = {
+			tableNames: () => [
+				'__kit_schema_catalog',
+				'__kit_migrations',
+				'__kit_unique_keys',
+				'__kit_row_guards',
+				'__kit_sequences',
+				'docs'
+			],
+			tableColumnSpecs: (name: string) =>
+				name === 'docs'
+					? [
+							{ id: 1, name: 'id', ty: 1, primaryKey: true, nullable: false },
+							{ id: 2, name: 'body', ty: 3, primaryKey: false, nullable: false }
+						]
+					: [],
+			tableIndexSpecs: () => physical,
+			createTable: () => {},
+			startCreateIndex: (_table: string, spec: { name: string; columnId: number; kind: number; bm25K1?: number }) => {
+				physical.push(spec);
+				return 42n;
+			},
+			indexJob: () => ({ jobId: 42n, state: 'succeeded', progress: 1, done: 1n, total: 1n }),
+			waitIndexJob: async () => ({ jobId: 42n, state: 'succeeded', progress: 1, done: 1n, total: 1n }),
+			table: (name: string) => ({
+				query: () => [],
+				put: () => ({ rowId: 1n }),
+				commit: () => {
+					if (name === '__kit_schema_catalog' && failCatalogCommit) {
+						throw new Error('disk full');
+					}
+					if (name === '__kit_schema_catalog') catalogWrites += 1;
+					return 1n;
+				}
+			})
+		};
+		const initialize = (KitDatabase as unknown as { initialize: (db: unknown, schema: Schema) => KitDatabase }).initialize;
+		const db = initialize(mockDb, new Schema([bare]));
+		const writesAfterInit = catalogWrites;
+
+		const jobId = db.startCreateIndex('docs', index(['body'], { name: 'idx_retry', bm25: true, bm25K1: 1.5 }));
+		failCatalogCommit = true;
+		await expect(db.waitIndexBuild(jobId, 5_000)).rejects.toThrow(/disk full/i);
+		expect(db.schema.table('docs').indexes).toEqual([]);
+		expect(catalogWrites).toBe(writesAfterInit);
+
+		// Retry once catalog writes succeed: reconciles memory and writes catalog.
+		failCatalogCommit = false;
+		const rec = db.indexBuild(jobId);
+		expect(rec.state).toBe('succeeded');
+		expect(db.schema.table('docs').indexes.map((i) => i.name)).toEqual(['idx_retry']);
+		expect(catalogWrites).toBe(writesAfterInit + 1);
+	});
+
+	it('compares BM25 float options with exact f32 semantics and rejects NaN', () => {
+		const dir = makeTempDir();
+		const initial = table('docs', {
+			columns: [int('id', { primaryKey: true }), text('body')],
+			primaryKey: 'id',
+			indexes: [index(['body'], { name: 'idx_body', bm25: true, bm25K1: 12345.6789, bm25B: 0.75 })]
+		});
+		const first = KitDatabase.openSync(dir, new Schema([initial]));
+		first.close();
+
+		try {
+			// Same large f64 value round-tripping through engine f32 must be accepted.
+			const same = KitDatabase.openSync(dir, new Schema([initial]));
+			same.close();
+
+			// Distinct f32 value (0.75 vs 0.7500005) must be rejected.
+			const tinyDrift = table('docs', {
+				columns: [int('id', { primaryKey: true }), text('body')],
+				primaryKey: 'id',
+				indexes: [index(['body'], { name: 'idx_body', bm25: true, bm25K1: 12345.6789, bm25B: 0.7500005 })]
+			});
+			expect(() => KitDatabase.openSync(dir, new Schema([tinyDrift]))).toThrow(/incompatible/i);
+
+			// NaN must be rejected.
+			const nanDrift = table('docs', {
+				columns: [int('id', { primaryKey: true }), text('body')],
+				primaryKey: 'id',
+				indexes: [index(['body'], { name: 'idx_body', bm25: true, bm25K1: Number.NaN, bm25B: 0.75 })]
+			});
+			expect(() => KitDatabase.openSync(dir, new Schema([nanDrift]))).toThrow(/incompatible/i);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('reopens existing default MinHash and LearnedRange tables without false incompatibility', () => {
+		const docs = table('docs', {
+			columns: [int('id', { primaryKey: true }), int('score'), text('tags')],
+			primaryKey: 'id',
+			indexes: [
+				index(['score'], { name: 'idx_score', learnedRange: true }),
+				index(['tags'], { name: 'idx_tags', minhash: true })
+			]
+		});
+		const dir = makeTempDir();
+		const first = KitDatabase.openSync(dir, new Schema([docs]));
+		first.insertInto(docs).values({ id: 1n, score: 42n, tags: '["a","b"]' }).executeSync();
+		first.close();
+
+		const reopened = KitDatabase.openSync(dir, new Schema([docs]));
+		try {
+			expect(reopened.schema.table('docs').indexes.map((i) => i.kind).sort()).toEqual([
+				'learned_range',
+				'minhash'
+			]);
+		} finally {
+			reopened.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('handles SQL-created multi-column BM25 indexes across reopen and migration rebuild', async () => {
+		const bare = table('docs', {
+			columns: [int('id', { primaryKey: true }), text('title'), text('body'), text('slug')],
+			primaryKey: 'id'
+		});
+		const withSqlIndex = table('docs', {
+			columns: [int('id', { primaryKey: true }), text('title'), text('body'), text('slug')],
+			primaryKey: 'id',
+			indexes: [index(['title', 'body'], { name: 'ix', bm25: true })]
+		});
+		const dir = makeTempDir();
+		const first = KitDatabase.openSync(dir, new Schema([bare]));
+		first
+			.insertInto(bare)
+			.values({ id: 1n, title: 'portfolio alert', body: 'earnings losses', slug: 's1' })
+			.executeSync();
+		await first.sql('CREATE INDEX ix ON docs USING bm25 (title, body)');
+		first.close();
+
+		const reopened = KitDatabase.openSync(dir, new Schema([withSqlIndex]));
+		try {
+			expect(reopened.nativeDb.tableIndexSpecs?.('docs').map((i) => i.name)).toEqual(
+				expect.arrayContaining(['ix', 'ix_body'])
+			);
+			expect(reopened.nativeDb.tableIndexSpecs?.('docs').map((i) => i.name)).not.toContain('ix_title');
+
+			// Migration rebuild (unique addIndex triggers rebuildTableSync) preserves physical names `ix` & `ix_body`.
+			await addIndex(reopened, 'docs', index(['slug'], { name: 'idx_slug', unique: true }));
+			const rebuiltNames = reopened.nativeDb.tableIndexSpecs?.('docs').map((i) => i.name) ?? [];
+			expect(rebuiltNames).toEqual(expect.arrayContaining(['ix', 'ix_body', 'idx_slug_slug']));
+			expect(rebuiltNames).not.toContain('ix_title');
+		} finally {
+			reopened.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('disambiguates multiple unnamed BM25 retrievers in hybrid search', () => {
+		const docs = table('docs', {
+			columns: [int('id', { primaryKey: true }), text('title'), text('body')],
+			primaryKey: 'id',
+			indexes: [index(['title', 'body'], { name: 'idx_docs_text', bm25: true })]
+		});
+		const dir = makeTempDir();
+		const db = KitDatabase.openSync(dir, new Schema([docs]));
+		try {
+			db.insertInto(docs)
+				.values({ id: 1n, title: 'portfolio alert', body: 'earnings losses' })
+				.executeSync();
+			db.insertInto(docs)
+				.values({ id: 2n, title: 'weather update', body: 'sunny forecast' })
+				.executeSync();
+			const hits = db.search('docs', {
+				retrievers: [
+					{ kind: 'bm25', column: 'title', k: 2, query: 'portfolio' },
+					{ kind: 'bm25', column: 'body', k: 2, query: 'earnings' }
+				],
+				limit: 2
+			});
+			expect(hits).toHaveLength(1);
+			const names = hits[0]!.components.map((c) => c.retrieverName);
+			expect(new Set(names).size).toBe(2);
+		} finally {
+			db.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('renames idx_body to idx without retaining stale logical name', async () => {
+		const initial = table('docs', {
+			columns: [int('id', { primaryKey: true }), text('body')],
+			primaryKey: 'id',
+			indexes: [index(['body'], { name: 'idx_body', bm25: true, bm25K1: 1.2 })]
+		});
+		const dir = makeTempDir();
+		const db = KitDatabase.openSync(dir, new Schema([initial]));
+		try {
+			db.insertInto(initial).values({ id: 1n, body: 'portfolio losses' }).executeSync();
+			const jobId = db.startReplaceIndex(
+				'docs',
+				'idx_body',
+				index(['body'], { name: 'idx', bm25: true, bm25K1: 1.5 })
+			);
+			const job = await db.waitIndexBuild(jobId, 60_000);
+			expect(job.state).toBe('succeeded');
+			expect(db.schema.table('docs').indexes.map((i) => i.name)).toEqual(['idx']);
 		} finally {
 			db.close();
 			rmSync(dir, { recursive: true, force: true });

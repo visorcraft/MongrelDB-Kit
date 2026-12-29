@@ -1949,6 +1949,180 @@ fn diff_indexes(name: &str, stored: &Table, code: &Table, note: &mut impl FnMut(
                     idx.name, prev.unique, idx.unique
                 ));
             }
+            if prev.kind != idx.kind {
+                note(format!(
+                    "~ index {name}.{} kind: {:?} -> {:?}",
+                    idx.name, prev.kind, idx.kind
+                ));
+            }
+            if prev.predicate != idx.predicate {
+                note(format!(
+                    "~ index {name}.{} predicate: {:?} -> {:?}",
+                    idx.name, prev.predicate, idx.predicate
+                ));
+            }
+            if prev.kind == mongreldb_kit_core::schema::IndexKind::Bm25
+                && idx.kind == mongreldb_kit_core::schema::IndexKind::Bm25
+            {
+                let canonical_f32_equal = |a: f32, b: f32| -> bool {
+                    if !a.is_finite() || !b.is_finite() {
+                        return false;
+                    }
+                    let norm = |v: f32| {
+                        if v == 0.0 {
+                            0.0_f32.to_bits()
+                        } else {
+                            v.to_bits()
+                        }
+                    };
+                    norm(a) == norm(b)
+                };
+                let prev_k1 = prev.bm25_k1.unwrap_or(1.2);
+                let code_k1 = idx.bm25_k1.unwrap_or(1.2);
+                if !canonical_f32_equal(prev_k1, code_k1) {
+                    note(format!(
+                        "~ index {name}.{} bm25_k1: {prev_k1} -> {code_k1}",
+                        idx.name
+                    ));
+                }
+                let prev_b = prev.bm25_b.unwrap_or(0.75);
+                let code_b = idx.bm25_b.unwrap_or(0.75);
+                if !canonical_f32_equal(prev_b, code_b) {
+                    note(format!(
+                        "~ index {name}.{} bm25_b: {prev_b} -> {code_b}",
+                        idx.name
+                    ));
+                }
+                let prev_lc = prev.bm25_lowercase.unwrap_or(true);
+                let code_lc = idx.bm25_lowercase.unwrap_or(true);
+                if prev_lc != code_lc {
+                    note(format!(
+                        "~ index {name}.{} bm25_lowercase: {prev_lc} -> {code_lc}",
+                        idx.name
+                    ));
+                }
+                let prev_sw = prev.bm25_stopwords.unwrap_or(true);
+                let code_sw = idx.bm25_stopwords.unwrap_or(true);
+                if prev_sw != code_sw {
+                    note(format!(
+                        "~ index {name}.{} bm25_stopwords: {prev_sw} -> {code_sw}",
+                        idx.name
+                    ));
+                }
+                let prev_st = prev.bm25_stemming.unwrap_or(true);
+                let code_st = idx.bm25_stemming.unwrap_or(true);
+                if prev_st != code_st {
+                    note(format!(
+                        "~ index {name}.{} bm25_stemming: {prev_st} -> {code_st}",
+                        idx.name
+                    ));
+                }
+            }
+            if prev.kind == mongreldb_kit_core::schema::IndexKind::Ann
+                && idx.kind == mongreldb_kit_core::schema::IndexKind::Ann
+            {
+                if prev.ann_quantization != idx.ann_quantization {
+                    note(format!(
+                        "~ index {name}.{} ann_quantization: {:?} -> {:?}",
+                        idx.name, prev.ann_quantization, idx.ann_quantization
+                    ));
+                }
+                if prev.ann_algorithm != idx.ann_algorithm {
+                    note(format!(
+                        "~ index {name}.{} ann_algorithm: {:?} -> {:?}",
+                        idx.name, prev.ann_algorithm, idx.ann_algorithm
+                    ));
+                }
+                if prev.ann_m != idx.ann_m {
+                    note(format!(
+                        "~ index {name}.{} ann_m: {:?} -> {:?}",
+                        idx.name, prev.ann_m, idx.ann_m
+                    ));
+                }
+                if prev.ann_ef_construction != idx.ann_ef_construction {
+                    note(format!(
+                        "~ index {name}.{} ann_ef_construction: {:?} -> {:?}",
+                        idx.name, prev.ann_ef_construction, idx.ann_ef_construction
+                    ));
+                }
+                if prev.ann_ef_search != idx.ann_ef_search {
+                    note(format!(
+                        "~ index {name}.{} ann_ef_search: {:?} -> {:?}",
+                        idx.name, prev.ann_ef_search, idx.ann_ef_search
+                    ));
+                }
+                if prev.ann_diskann_r != idx.ann_diskann_r
+                    || prev.ann_diskann_l != idx.ann_diskann_l
+                    || prev.ann_diskann_beam_width != idx.ann_diskann_beam_width
+                    || prev.ann_diskann_alpha != idx.ann_diskann_alpha
+                {
+                    note(format!(
+                        "~ index {name}.{} ann_diskann: ({:?},{:?},{:?},{:?}) -> ({:?},{:?},{:?},{:?})",
+                        idx.name,
+                        prev.ann_diskann_r,
+                        prev.ann_diskann_l,
+                        prev.ann_diskann_beam_width,
+                        prev.ann_diskann_alpha,
+                        idx.ann_diskann_r,
+                        idx.ann_diskann_l,
+                        idx.ann_diskann_beam_width,
+                        idx.ann_diskann_alpha
+                    ));
+                }
+                if prev.ann_ivf_nlist != idx.ann_ivf_nlist
+                    || prev.ann_ivf_nprobe != idx.ann_ivf_nprobe
+                    || prev.ann_ivf_training_samples != idx.ann_ivf_training_samples
+                {
+                    note(format!(
+                        "~ index {name}.{} ann_ivf: ({:?},{:?},{:?}) -> ({:?},{:?},{:?})",
+                        idx.name,
+                        prev.ann_ivf_nlist,
+                        prev.ann_ivf_nprobe,
+                        prev.ann_ivf_training_samples,
+                        idx.ann_ivf_nlist,
+                        idx.ann_ivf_nprobe,
+                        idx.ann_ivf_training_samples
+                    ));
+                }
+                if prev.ann_pq_training_samples != idx.ann_pq_training_samples
+                    || prev.ann_pq_seed != idx.ann_pq_seed
+                    || prev.ann_pq_rerank_factor != idx.ann_pq_rerank_factor
+                {
+                    note(format!(
+                        "~ index {name}.{} ann_pq: ({:?},{:?},{:?}) -> ({:?},{:?},{:?})",
+                        idx.name,
+                        prev.ann_pq_training_samples,
+                        prev.ann_pq_seed,
+                        prev.ann_pq_rerank_factor,
+                        idx.ann_pq_training_samples,
+                        idx.ann_pq_seed,
+                        idx.ann_pq_rerank_factor
+                    ));
+                }
+            }
+            if prev.kind == mongreldb_kit_core::schema::IndexKind::MinHash
+                && idx.kind == mongreldb_kit_core::schema::IndexKind::MinHash
+                && (prev.minhash_permutations != idx.minhash_permutations
+                    || prev.minhash_bands != idx.minhash_bands)
+            {
+                note(format!(
+                    "~ index {name}.{} minhash options: ({:?},{:?}) -> ({:?},{:?})",
+                    idx.name,
+                    prev.minhash_permutations,
+                    prev.minhash_bands,
+                    idx.minhash_permutations,
+                    idx.minhash_bands
+                ));
+            }
+            if prev.kind == mongreldb_kit_core::schema::IndexKind::LearnedRange
+                && idx.kind == mongreldb_kit_core::schema::IndexKind::LearnedRange
+                && prev.learned_range_epsilon != idx.learned_range_epsilon
+            {
+                note(format!(
+                    "~ index {name}.{} learned_range_epsilon: {:?} -> {:?}",
+                    idx.name, prev.learned_range_epsilon, idx.learned_range_epsilon
+                ));
+            }
         }
     }
 }
