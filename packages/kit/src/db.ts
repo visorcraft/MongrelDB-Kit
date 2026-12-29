@@ -14,7 +14,9 @@ import type {
 	RowJs,
 	TypedColumn,
 	CacheStatsJs,
-	TriggerConfigJs
+	TriggerConfigJs,
+	SearchHitJs,
+	RetrieverSpecJs
 } from '@visorcraft/mongreldb/native.js';
 import {
 	AnnQuantizationSpec,
@@ -359,6 +361,11 @@ type MongrelIndexSpec = {
 	product?: { numSubvectors: number; bits?: number; trainingSamples?: number; seed?: bigint; rerankFactor?: number };
 	minhashPermutations?: number;
 	minhashBands?: number;
+	bm25K1?: number;
+	bm25B?: number;
+	bm25Lowercase?: boolean;
+	bm25Stopwords?: boolean;
+	bm25Stemming?: boolean;
 	learnedRangeEpsilon?: number;
 };
 
@@ -515,7 +522,9 @@ function toMongrelIndex(table: TableSpec, index: TableSpec['indexes'][number], c
 							? addon.IndexKindSpec.MinHash
 							: index.kind === 'learned_range'
 								? addon.IndexKindSpec.LearnedRange
-								: addon.IndexKindSpec.Bitmap,
+								: index.kind === 'bm25'
+									? addon.IndexKindSpec.Bm25
+									: addon.IndexKindSpec.Bitmap,
 		annQuantization: quantization,
 		annAlgorithm: algorithm,
 		predicate: index.predicate,
@@ -544,7 +553,12 @@ function toMongrelIndex(table: TableSpec, index: TableSpec['indexes'][number], c
 			: undefined,
 		minhashPermutations: index.minhashPermutations,
 		minhashBands: index.minhashBands,
-		learnedRangeEpsilon: index.learnedRangeEpsilon
+		learnedRangeEpsilon: index.learnedRangeEpsilon,
+		bm25K1: index.bm25K1,
+		bm25B: index.bm25B,
+		bm25Lowercase: index.bm25Lowercase,
+		bm25Stopwords: index.bm25Stopwords,
+		bm25Stemming: index.bm25Stemming
 	};
 }
 
@@ -819,8 +833,40 @@ export class KitDatabase {
 	}
 
 	private ensureAppTable(table: TableSpec): void {
-		if (this.db.tableNames().includes(table.name)) return;
+		if (this.db.tableNames().includes(table.name)) {
+			this.ensureDeclaredIndexes(table);
+			return;
+		}
 		this.db.createTable(table.name, toMongrelSchema(table));
+	}
+
+	private ensureDeclaredIndexes(table: TableSpec): void {
+		for (const index of table.indexes) {
+			if (index.unique || index.columns.length !== 1) continue;
+			try {
+				const jobId = this.startCreateIndex(table.name, index);
+				this.waitIndexBuildSync(jobId);
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				if (/already exists/i.test(message)) continue;
+				throw error;
+			}
+		}
+	}
+
+	private waitIndexBuildSync(jobId: bigint): void {
+		const deadline = Date.now() + 60_000;
+		const lock = new Int32Array(new SharedArrayBuffer(4));
+		while (Date.now() < deadline) {
+			const job = this.indexBuild(jobId);
+			if (job.state === 'succeeded') return;
+			if (job.state === 'failed') {
+				if (/already exists/i.test(job.error ?? '')) return;
+				throw new Error(`Index build ${jobId} failed: ${job.error ?? job.state}`);
+			}
+			Atomics.wait(lock, 0, 0, 20);
+		}
+		throw new Error(`Index build ${jobId} timed out`);
 	}
 
 	private writeSchemaCatalog(): void {
@@ -898,12 +944,18 @@ export class KitDatabase {
 		if (old.columns.length !== 1 || replacement.columns.length !== 1) {
 			throw new Error('Online index jobs require exactly one column');
 		}
-		const oldPhysicalName = `${old.name}_${old.columns[0]!}`;
-		return this.db.startReplaceIndex(
-			tableName,
-			oldPhysicalName,
-			toMongrelIndex(table, replacement, replacement.columns[0]!)
-		);
+		const column = old.columns[0]!;
+		const replacementIndex = toMongrelIndex(table, replacement, replacement.columns[0]!);
+		const appended = `${old.name}_${column}`;
+		try {
+			return this.db.startReplaceIndex(tableName, appended, replacementIndex);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			if (old.name.endsWith(`_${column}`) && /does not exist/i.test(message)) {
+				return this.db.startReplaceIndex(tableName, old.name, replacementIndex);
+			}
+			throw error;
+		}
 	}
 
 	resumeIndexBuild(jobId: bigint): void {
@@ -1456,6 +1508,60 @@ export class KitDatabase {
 	 * `tableFromIPC`. */
 	queryArrowAsync(table: string, conditions: ConditionSpec[]): Promise<Buffer> {
 		return this.db.table(table).queryArrowAsync(conditions);
+	}
+
+	/**
+	 * Hybrid scored search over in-engine retrievers, including BM25.
+	 * Column references are Kit names; ids are resolved against the table schema.
+	 */
+	search(
+		table: string,
+		spec: {
+			retrievers: Array<
+				| { kind: 'ann'; column: string; name?: string; weight?: number; k: number; query: number[] }
+				| { kind: 'sparse'; column: string; name?: string; weight?: number; k: number; query: [number, number][] }
+				| { kind: 'minhash'; column: string; name?: string; weight?: number; k: number; members: string[] }
+				| { kind: 'bm25'; column: string; name?: string; weight?: number; k: number; query: string }
+			>;
+			must?: ConditionSpec[];
+			fusionConstant?: number;
+			limit: number;
+		}
+	): SearchHitJs[] {
+		const schema = this.schema.table(table);
+		const retrievers: RetrieverSpecJs[] = spec.retrievers.map((retriever) => {
+			const column = schema.columns.find((candidate) => candidate.name === retriever.column);
+			if (!column) {
+				throw new Error(`unknown column "${retriever.column}"`);
+			}
+			const base = {
+				kind: retriever.kind,
+				columnId: column.id,
+				name: retriever.name ?? retriever.kind,
+				weight: retriever.weight ?? 1,
+				k: retriever.k
+			};
+			if (retriever.kind === 'ann') {
+				return { ...base, embedding: retriever.query };
+			}
+			if (retriever.kind === 'sparse') {
+				return {
+					...base,
+					sparseTokens: retriever.query.map((pair) => pair[0]),
+					sparseWeights: retriever.query.map((pair) => pair[1])
+				};
+			}
+			if (retriever.kind === 'minhash') {
+				return { ...base, members: retriever.members };
+			}
+			return { ...base, query: retriever.query };
+		});
+		return this.db.table(table).search({
+			must: spec.must,
+			retrievers,
+			fusionConstant: spec.fusionConstant,
+			limit: spec.limit
+		});
 	}
 
 	/**

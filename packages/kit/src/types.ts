@@ -92,7 +92,7 @@ export interface IndexSpec {
 	 * `contains(col, needle)` pushes down to the engine instead of scanning.
 	 * `learned_range` builds a PGM zonemap that accelerates range predicates
 	 * (`gt`/`gte`/`lt`/`lte`) on numeric/timestamp columns. */
-	kind?: 'bitmap' | 'fm' | 'ann' | 'sparse' | 'minhash' | 'learned_range';
+	kind?: 'bitmap' | 'fm' | 'ann' | 'sparse' | 'minhash' | 'learned_range' | 'bm25';
 	/** ANN representation and metric. Defaults to sign-bit Hamming. `product`
 	 * selects product quantization; the codebook parameters come from
 	 * `annPqNumSubvectors` (required) and `annPqBits` (default 8). */
@@ -134,6 +134,13 @@ export interface IndexSpec {
 	minhashPermutations?: number;
 	minhashBands?: number;
 	learnedRangeEpsilon?: number;
+	/** BM25 term-frequency saturation. Engine default 1.2. */
+	bm25K1?: number;
+	/** BM25 length normalization. Engine default 0.75. */
+	bm25B?: number;
+	bm25Lowercase?: boolean;
+	bm25Stopwords?: boolean;
+	bm25Stemming?: boolean;
 }
 
 export interface ForeignKeySpec {

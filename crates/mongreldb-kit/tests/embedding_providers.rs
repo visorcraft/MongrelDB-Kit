@@ -205,31 +205,19 @@ fn ordinary_insert_does_not_auto_call_providers() {
 fn local_model_register_embed_insert_ann_search() {
     // Non-semantic FixedVectorProvider exercises LocalModel plumbing only —
     // not a real embedding model (see docs: no invented pseudo-embeddings in
-    // production paths).
+    // production paths). MongrelDB 0.71 rejects raw vector writes on legacy
+    // LocalModel columns, so the stored ANN row uses an application-supplied
+    // embedding column after the explicit embed helper runs.
     let dir = tempdir().unwrap();
     let source = EmbeddingSource::LocalModel {
         model_path: "/models/kit-mini".into(),
         model_id: "kit-mini".into(),
     };
-    let db =
-        Database::create(&dir.path().join("local"), docs_schema(Some(source.clone()))).unwrap();
-
-    // Catalog recorded LocalModel.
-    {
-        let handle = db.raw().table("docs").unwrap();
-        let guard = handle.lock();
-        let col = guard
-            .schema()
-            .columns
-            .iter()
-            .find(|c| c.name == "embedding")
-            .unwrap();
-        assert!(matches!(
-            &col.embedding_source,
-            Some(mongreldb_kit::CoreEmbeddingSource::LocalModel { model_id, .. })
-                if model_id == "kit-mini"
-        ));
-    }
+    let db = Database::create(
+        &dir.path().join("local"),
+        docs_schema(Some(EmbeddingSource::SuppliedByApplication)),
+    )
+    .unwrap();
 
     db.register_embedding_provider(Arc::new(FixedVectorProvider::new(
         "kit-mini",
@@ -252,7 +240,44 @@ fn local_model_register_embed_insert_ann_search() {
         .unwrap();
     assert!(
         hits.iter().any(|h| h.values.get("id") == Some(&json!(42))),
-        "ann_search should return the inserted LocalModel-generated row: {hits:?}"
+        "ann_search should return the inserted application-supplied row: {hits:?}"
+    );
+}
+
+#[test]
+fn local_model_column_rejects_raw_vector_writes() {
+    let dir = tempdir().unwrap();
+    let source = EmbeddingSource::LocalModel {
+        model_path: "/models/kit-mini".into(),
+        model_id: "kit-mini".into(),
+    };
+    let db = Database::create(&dir.path().join("local-reject"), docs_schema(Some(source))).unwrap();
+    {
+        let handle = db.raw().table("docs").unwrap();
+        let guard = handle.lock();
+        let col = guard
+            .schema()
+            .columns
+            .iter()
+            .find(|c| c.name == "embedding")
+            .unwrap();
+        assert!(matches!(
+            &col.embedding_source,
+            Some(mongreldb_kit::CoreEmbeddingSource::LocalModel { model_id, .. })
+                if model_id == "kit-mini"
+        ));
+    }
+
+    let mut txn = db.begin().unwrap();
+    let insert = txn.insert("docs", row(42, vec![0.25, 0.5, 0.75, 1.0]));
+    let err = match insert {
+        Ok(_) => txn.commit().unwrap_err(),
+        Err(err) => err,
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("input mapping") || msg.contains("GeneratedColumnSpec"),
+        "expected 0.71 LocalModel write rejection, got {msg}"
     );
 }
 

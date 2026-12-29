@@ -1036,9 +1036,10 @@ fn cmd_index_create(
         "ann" | "hnsw" => "ann",
         "sparse" => "sparse",
         "learned" | "brin" | "learned_range" | "range" => "brin",
+        "bm25" | "fulltext_bm25" => "bm25",
         other => bail!("unknown index kind '{other}'"),
     };
-    let sql = format!("CREATE INDEX {name} ON {table} ({column}) USING {sql_kind}");
+    let sql = format!("CREATE INDEX {name} ON {table} USING {sql_kind} ({column})");
     db.sql(&sql).context("failed to create index")?;
     println!("created index {name} on {table}.{column} (kind: {kind})");
     Ok(())
@@ -1609,7 +1610,7 @@ fn cmd_count(
 
 fn cmd_schema_print(path: &Path, creds: Option<&Credentials>) -> Result<()> {
     let db = open_db(path, creds)?;
-    let json = serde_json::to_string_pretty(db.schema()).context("failed to serialize schema")?;
+    let json = serde_json::to_string_pretty(&db.schema()).context("failed to serialize schema")?;
     println!("{json}");
     Ok(())
 }

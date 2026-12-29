@@ -219,6 +219,8 @@ pub enum IndexKind {
     /// Learned zonemap (PGM) index for ordered range predicates on numeric /
     /// timestamp columns. Accelerates `Range`/`RangeF64` conditions.
     LearnedRange,
+    /// Built-in BM25 retrieval over analyzed text on a Bytes/Text column.
+    Bm25,
 }
 
 /// ANN representation and distance metric.
@@ -254,7 +256,7 @@ pub enum AnnAlgorithm {
 }
 
 /// An index on one or more columns.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Index {
     pub name: String,
     pub columns: Vec<String>,
@@ -321,6 +323,21 @@ pub struct Index {
     /// Learned-range error bound. Engine default when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub learned_range_epsilon: Option<usize>,
+    /// BM25 term-frequency saturation (`k1`). Engine default 1.2 when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bm25_k1: Option<f32>,
+    /// BM25 length normalization (`b`). Engine default 0.75 when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bm25_b: Option<f32>,
+    /// BM25 analyzer: lowercase tokens. Engine default true when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bm25_lowercase: Option<bool>,
+    /// BM25 analyzer: drop English stopwords. Engine default true when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bm25_stopwords: Option<bool>,
+    /// BM25 analyzer: Porter stemming. Engine default true when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bm25_stemming: Option<bool>,
 }
 
 /// A uniqueness constraint over one or more columns.

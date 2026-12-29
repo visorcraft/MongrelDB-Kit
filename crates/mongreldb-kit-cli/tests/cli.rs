@@ -329,3 +329,40 @@ fn diff_detects_column_id_reuse() {
         .stdout(contains("! column id 2 on users reused"))
         .stdout(contains("\"email\" -> \"handle\""));
 }
+
+#[test]
+fn index_create_bm25_builds_a_bm25_index() {
+    let path = temp_db_path();
+    bin().arg("init").arg(&path).assert().success();
+    bin()
+        .arg("sql")
+        .arg(&path)
+        .arg("CREATE TABLE docs (id BIGINT PRIMARY KEY, body TEXT)")
+        .assert()
+        .success();
+    bin()
+        .args([
+            "index",
+            "create",
+            path.to_str().unwrap(),
+            "docs",
+            "docs_body",
+            "--column",
+            "body",
+            "--kind",
+            "bm25",
+        ])
+        .assert()
+        .success()
+        .stdout(contains("kind: bm25"));
+    let db = Database::open(&path).unwrap();
+    let schema = db.raw().table("docs").unwrap().lock().schema().clone();
+    assert!(
+        schema
+            .indexes
+            .iter()
+            .any(|index| format!("{:?}", index.kind).contains("Bm25")),
+        "CLI BM25 create must publish IndexKind::Bm25, got {:?}",
+        schema.indexes
+    );
+}

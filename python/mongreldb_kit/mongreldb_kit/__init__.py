@@ -1218,10 +1218,16 @@ def index(
     minhash_permutations: Optional[int] = None,
     minhash_bands: Optional[int] = None,
     learned_range_epsilon: Optional[int] = None,
+    bm25_k1: Optional[float] = None,
+    bm25_b: Optional[float] = None,
+    bm25_lowercase: Optional[bool] = None,
+    bm25_stopwords: Optional[bool] = None,
+    bm25_stemming: Optional[bool] = None,
 ) -> dict[str, Any]:
     """Declare a secondary index. ``kind`` is ``bitmap`` (default), ``fm``,
-    ``ann``, ``sparse``, ``minhash`` (set-similarity), or ``learned_range``
-    (PGM zonemap for range predicates; aliases: ``learned``, ``brin``).
+    ``ann``, ``sparse``, ``minhash`` (set-similarity), ``learned_range``
+    (PGM zonemap for range predicates; aliases: ``learned``, ``brin``), or
+    ``bm25`` (in-engine BM25 text retrieval; alias: ``fulltext_bm25``).
 
     For ``kind="ann"``:
 
@@ -1240,6 +1246,7 @@ def index(
         "minhash": "min_hash",
         "learned": "learned_range",
         "brin": "learned_range",
+        "fulltext_bm25": "bm25",
     }
     normalized_kind = aliases.get(kind, kind)
     valid_algorithms = {"hnsw", "diskann", "ivf"}
@@ -1307,6 +1314,11 @@ def index(
         "minhash_permutations": minhash_permutations,
         "minhash_bands": minhash_bands,
         "learned_range_epsilon": learned_range_epsilon,
+        "bm25_k1": bm25_k1,
+        "bm25_b": bm25_b,
+        "bm25_lowercase": bm25_lowercase,
+        "bm25_stopwords": bm25_stopwords,
+        "bm25_stemming": bm25_stemming,
     }.items():
         if value is not None:
             result[key] = value

@@ -145,6 +145,7 @@ pub(crate) fn to_core_indexes(table: &KitTable, index: &KitIndex) -> Result<Vec<
         KitIndexKind::Sparse => IndexKind::Sparse,
         KitIndexKind::MinHash => IndexKind::MinHash,
         KitIndexKind::LearnedRange => IndexKind::LearnedRange,
+        KitIndexKind::Bm25 => IndexKind::Bm25,
     };
     index
         .columns
@@ -251,6 +252,22 @@ pub(crate) fn to_core_indexes(table: &KitTable, index: &KitIndex) -> Result<Vec<
                                 .unwrap_or_else(|| LearnedRangeOptions::default().epsilon),
                         },
                     ),
+                    bm25: (kind == IndexKind::Bm25).then_some({
+                        let defaults = mongreldb_core::index::Bm25Options::default();
+                        mongreldb_core::index::Bm25Options {
+                            k1: index.bm25_k1.unwrap_or(defaults.k1),
+                            b: index.bm25_b.unwrap_or(defaults.b),
+                            analyzer: mongreldb_core::index::AnalyzerConfig {
+                                lowercase: index
+                                    .bm25_lowercase
+                                    .unwrap_or(defaults.analyzer.lowercase),
+                                stopwords: index
+                                    .bm25_stopwords
+                                    .unwrap_or(defaults.analyzer.stopwords),
+                                stemming: index.bm25_stemming.unwrap_or(defaults.analyzer.stemming),
+                            },
+                        }
+                    }),
                 },
             })
         })

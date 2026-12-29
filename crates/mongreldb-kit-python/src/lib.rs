@@ -542,6 +542,20 @@ fn parse_search_spec(
                     members,
                 }
             }
+            "bm25" => {
+                let query = r
+                    .get("query")
+                    .and_then(|x| x.as_str())
+                    .ok_or_else(|| PyRuntimeError::new_err("bm25.query required"))?
+                    .to_string();
+                SearchRetriever::Bm25 {
+                    column,
+                    name,
+                    weight,
+                    k,
+                    query,
+                }
+            }
             other => {
                 return Err(PyRuntimeError::new_err(format!(
                     "unknown retriever kind {other}"

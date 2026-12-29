@@ -34,7 +34,8 @@ pub fn migrate(db: &mut crate::db::Database, migrations: &[Migration]) -> Result
     // Apply DDL ops directly. Each op is individually durable in core; the
     // migration record transaction below makes the applied versions atomic.
     for migration in &pending {
-        apply_migration_ops(db, migration, &db.schema)?;
+        let schema = db.schema();
+        apply_migration_ops(db, migration, &schema)?;
     }
 
     // Record all newly-applied migrations in one transaction.
@@ -45,7 +46,8 @@ pub fn migrate(db: &mut crate::db::Database, migrations: &[Migration]) -> Result
     txn.commit().map_err(KitError::from)?;
 
     // Persist the updated schema and reload it.
-    crate::db::persist_schema(db, &db.schema)?;
+    let schema = db.schema();
+    crate::db::persist_schema(db, &schema)?;
     let fresh = crate::db::load_schema(db.root())?;
     db.set_schema(fresh);
     Ok(())

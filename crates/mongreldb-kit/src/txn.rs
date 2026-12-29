@@ -56,6 +56,7 @@ const UNCOMMITTED_ROW_ID: u64 = u64::MAX;
 /// A kit transaction.
 pub struct Transaction<'a> {
     db: &'a crate::db::Database,
+    schema: mongreldb_kit_core::schema::Schema,
     core: mongreldb_core::txn::Transaction<'a>,
     staged: Vec<StagedOp>,
     /// Unique keys reserved within this (uncommitted) transaction.
@@ -119,6 +120,7 @@ impl<'a> Transaction<'a> {
     ) -> Self {
         Self {
             db,
+            schema: db.schema(),
             core,
             staged: Vec::new(),
             staged_unique: Vec::new(),
@@ -584,7 +586,7 @@ impl<'a> Transaction<'a> {
                 "truncate cannot be combined with prior writes on {table}"
             )));
         }
-        if self.db.schema.tables.iter().any(|other| {
+        if self.schema.tables.iter().any(|other| {
             other.name != t.name
                 && other
                     .foreign_keys
@@ -1064,6 +1066,7 @@ impl<'a> Transaction<'a> {
                     mongreldb_core::query::RetrieverScore::MinHashEstimatedJaccard(v) => {
                         ("minhash_estimated_jaccard".into(), f64::from(v))
                     }
+                    mongreldb_core::query::RetrieverScore::Bm25(v) => ("bm25".into(), v),
                 };
                 crate::search::TextRetrieveHit {
                     row_id: hit.row_id.0,
@@ -1185,7 +1188,7 @@ impl<'a> Transaction<'a> {
     /// resolves them via native indexes (Kit Priority 1 pushdown).
     fn exec_ctx(&self) -> ExecCtx<'_> {
         ExecCtx::new(
-            Some(&self.db.schema),
+            Some(&self.schema),
             |name: &str, conds: Option<&[Condition]>| match conds {
                 Some(c) if !c.is_empty() => self.snapshot_rows_pushed(name, c),
                 _ => self.snapshot_rows(name),
@@ -1243,7 +1246,7 @@ impl<'a> Transaction<'a> {
     }
 
     fn require_table(&self, name: &str) -> Result<&KitTable> {
-        self.db
+        self.schema
             .table(name)
             .ok_or_else(|| KitError::Integrity(format!("table {name} not found")))
     }
@@ -1838,7 +1841,7 @@ impl<'a> Transaction<'a> {
     // ── delete planning ────────────────────────────────────────────────────
 
     fn plan_delete(&self, table: &str, row: &Row) -> Result<(DeletePlan, HashMap<String, Row>)> {
-        let schema = &self.db.schema;
+        let schema = &self.schema;
         let t = self.require_table(table)?;
         let pk_str = encoded_pk_for(t, &row.values);
         // Cache every child row discovered while planning, keyed by

@@ -47,6 +47,25 @@ describe('schema DSL', () => {
 		expect(users.unique[0]).toMatchObject({ name: 'uq_email', columns: ['email'] });
 	});
 
+	it('declares an in-engine BM25 index', () => {
+		const docs = table('docs', {
+			columns: [int('id', { primaryKey: true }), text('body')],
+			primaryKey: ['id'],
+			indexes: [index(['body'], { name: 'idx_docs_body', bm25: true, bm25K1: 1.2, bm25B: 0.75 })]
+		});
+		expect(docs.indexes[0]).toMatchObject({
+			name: 'idx_docs_body',
+			kind: 'bm25',
+			bm25K1: 1.2,
+			bm25B: 0.75
+		});
+	});
+
+	it('rejects conflicting index kinds and BM25 options without bm25', () => {
+		expect(() => index(['body'], { fm: true, bm25: true })).toThrow('conflicting kinds');
+		expect(() => index(['body'], { bm25K1: 1.5 })).toThrow('bm25K1 requires bm25: true');
+	});
+
 	it('rejects duplicate column names', () => {
 		expect(() =>
 			table('bad', {

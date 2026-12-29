@@ -14,6 +14,67 @@ function makeTempDir(): string {
 }
 
 describe('KitDatabase', () => {
+	it('creates a BM25 index and ranks text queries through Kit search', () => {
+		const docs = table('docs', {
+			columns: [int('id', { primaryKey: true }), text('body')],
+			primaryKey: 'id',
+			indexes: [index(['body'], { name: 'idx_docs_body', bm25: true })]
+		});
+		const dir = makeTempDir();
+		const db = KitDatabase.openSync(dir, new Schema([docs]));
+		try {
+			db.insertInto(docs).values({ id: 1n, body: 'portfolio losses after earnings report' }).executeSync();
+			db.insertInto(docs).values({ id: 2n, body: 'sunny weather and travel plans' }).executeSync();
+			db.insertInto(docs).values({ id: 3n, body: 'earnings losses hit the portfolio hard' }).executeSync();
+			const hits = db.search('docs', {
+				retrievers: [{ kind: 'bm25', column: 'body', k: 2, query: 'portfolio loss' }],
+				limit: 2
+			});
+			expect(hits).toHaveLength(2);
+			const ids = hits.map((hit) => Number(hit.cells.cells.find((cell) => cell.columnId === 1)?.int64));
+			expect(ids.includes(1) || ids.includes(3)).toBe(true);
+			expect(ids.includes(2)).toBe(false);
+			expect(hits[0]?.components[0]?.rawScoreKind).toBe('bm25');
+		} finally {
+			db.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('creates a declared BM25 index when reopening an existing table', () => {
+		const bare = table('docs', {
+			columns: [int('id', { primaryKey: true }), text('body')],
+			primaryKey: 'id'
+		});
+		const indexed = table('docs', {
+			columns: [int('id', { primaryKey: true }), text('body')],
+			primaryKey: 'id',
+			indexes: [index(['body'], { name: 'idx_docs_body', bm25: true, bm25K1: 1.5, bm25B: 0.5 })]
+		});
+		const dir = makeTempDir();
+		const first = KitDatabase.openSync(dir, new Schema([bare]));
+		first.insertInto(bare).values({ id: 1n, body: 'portfolio losses after earnings report' }).executeSync();
+		first.insertInto(bare).values({ id: 2n, body: 'sunny weather and travel plans' }).executeSync();
+		first.close();
+		const db = KitDatabase.openSync(dir, new Schema([indexed]));
+		try {
+			const hits = db.search('docs', {
+				retrievers: [{ kind: 'bm25', column: 'body', k: 2, query: 'portfolio' }],
+				limit: 2
+			});
+			expect(hits.length).toBeGreaterThan(0);
+			expect(hits[0]?.components[0]?.rawScoreKind).toBe('bm25');
+			expect(db.schema.table('docs').indexes[0]).toMatchObject({
+				kind: 'bm25',
+				bm25K1: 1.5,
+				bm25B: 0.5
+			});
+		} finally {
+			db.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	it('replaces BinarySign ANN with Dense through a durable online job', async () => {
 		const binary = index(['embedding'], {
 			name: 'idx_vectors_embedding',

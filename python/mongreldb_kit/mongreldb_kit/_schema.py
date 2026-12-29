@@ -77,7 +77,7 @@ class Index:
     name: str
     columns: list[str]
     unique: bool = False
-    # Index kind: "bitmap", "fm", "ann", "sparse", "learned_range", "min_hash".
+    # Index kind: "bitmap", "fm", "ann", "sparse", "learned_range", "min_hash", "bm25".
     # When omitted the engine picks a default per column type. Mirrors the
     # `index()` factory's `kind` kwarg and the kit-core `Index.kind`.
     kind: Optional[str] = None
@@ -105,6 +105,11 @@ class Index:
     minhash_permutations: Optional[int] = None
     minhash_bands: Optional[int] = None
     learned_range_epsilon: Optional[int] = None
+    bm25_k1: Optional[float] = None
+    bm25_b: Optional[float] = None
+    bm25_lowercase: Optional[bool] = None
+    bm25_stopwords: Optional[bool] = None
+    bm25_stemming: Optional[bool] = None
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {"name": self.name, "columns": list(self.columns), "unique": self.unique}
@@ -131,6 +136,11 @@ class Index:
             "minhash_permutations",
             "minhash_bands",
             "learned_range_epsilon",
+            "bm25_k1",
+            "bm25_b",
+            "bm25_lowercase",
+            "bm25_stopwords",
+            "bm25_stemming",
         ):
             value = getattr(self, key)
             if value is not None:

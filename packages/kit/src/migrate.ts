@@ -129,6 +129,11 @@ type MongrelSchemaSpec = {
 		minhashPermutations?: number;
 		minhashBands?: number;
 		learnedRangeEpsilon?: number;
+		bm25K1?: number;
+		bm25B?: number;
+		bm25Lowercase?: boolean;
+		bm25Stopwords?: boolean;
+		bm25Stemming?: boolean;
 	}[];
 };
 
@@ -256,7 +261,9 @@ function toMongrelSchema(table: TableSpec): MongrelSchemaSpec {
 									? IndexKindSpec.MinHash
 									: idx.kind === 'learned_range'
 										? IndexKindSpec.LearnedRange
-										: IndexKindSpec.Bitmap,
+										: idx.kind === 'bm25'
+											? IndexKindSpec.Bm25
+											: IndexKindSpec.Bitmap,
 				annQuantization: quantization,
 				annAlgorithm: algorithm,
 				predicate: idx.predicate,
@@ -285,7 +292,12 @@ function toMongrelSchema(table: TableSpec): MongrelSchemaSpec {
 					: undefined,
 				minhashPermutations: idx.minhashPermutations,
 				minhashBands: idx.minhashBands,
-				learnedRangeEpsilon: idx.learnedRangeEpsilon
+				learnedRangeEpsilon: idx.learnedRangeEpsilon,
+				bm25K1: idx.bm25K1,
+				bm25B: idx.bm25B,
+				bm25Lowercase: idx.bm25Lowercase,
+				bm25Stopwords: idx.bm25Stopwords,
+				bm25Stemming: idx.bm25Stemming
 			};
 		})
 	);

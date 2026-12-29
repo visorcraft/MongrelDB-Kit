@@ -94,7 +94,7 @@ impl From<SearchMetric> for VectorMetric {
     }
 }
 
-/// A named weighted retriever (ANN / sparse / MinHash).
+/// A named weighted retriever (ANN / sparse / MinHash / BM25).
 #[derive(Debug, Clone)]
 pub enum SearchRetriever {
     Ann {
@@ -117,6 +117,13 @@ pub enum SearchRetriever {
         weight: f64,
         k: usize,
         members: Vec<String>,
+    },
+    Bm25 {
+        column: String,
+        name: String,
+        weight: f64,
+        k: usize,
+        query: String,
     },
 }
 
@@ -297,6 +304,30 @@ fn build_named_retriever(table: &KitTable, r: &SearchRetriever) -> Result<NamedR
                 },
             )
         }
+        SearchRetriever::Bm25 {
+            column,
+            name,
+            weight,
+            k,
+            query,
+        } => {
+            validate_named(name, *weight, *k)?;
+            if query.trim().is_empty() {
+                return Err(KitError::Validation(
+                    "Bm25 retriever requires a non-empty query".into(),
+                ));
+            }
+            let column_id = resolve_column_id(table, column)?;
+            (
+                name.clone(),
+                *weight,
+                Retriever::Bm25 {
+                    column_id,
+                    query: query.clone(),
+                    k: *k,
+                },
+            )
+        }
     };
     Ok(NamedRetriever {
         name,
@@ -355,6 +386,7 @@ pub(crate) fn core_hit_to_kit(hit: CoreSearchHit, table: &KitTable) -> Result<Se
                 mongreldb_core::query::RetrieverScore::MinHashEstimatedJaccard(v) => {
                     ("minhash_estimated_jaccard".into(), f64::from(v))
                 }
+                mongreldb_core::query::RetrieverScore::Bm25(v) => ("bm25".into(), v),
             };
             SearchComponent {
                 retriever_name: c.retriever_name.to_string(),

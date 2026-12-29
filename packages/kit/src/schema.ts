@@ -305,6 +305,13 @@ export interface IndexOptions {
 	 * (`gt`/`gte`/`lt`/`lte`) on numeric/timestamp columns. */
 	learnedRange?: boolean;
 	learnedRangeEpsilon?: number;
+	/** Create an in-engine BM25 index on a text/bytes column. */
+	bm25?: boolean;
+	bm25K1?: number;
+	bm25B?: number;
+	bm25Lowercase?: boolean;
+	bm25Stopwords?: boolean;
+	bm25Stemming?: boolean;
 }
 
 export interface UniqueOptions {
@@ -352,6 +359,22 @@ export function index(columns: string[], opts: IndexOptions = {}): IndexSpec {
 	if (opts.annQuantization === 'product' && opts.annPqNumSubvectors === undefined) {
 		throw new Error("annQuantization: 'product' requires annPqNumSubvectors");
 	}
+	const kindFlags = [
+		opts.fm ? 'fm' : null,
+		opts.ann ? 'ann' : null,
+		opts.sparse ? 'sparse' : null,
+		opts.minhash ? 'minhash' : null,
+		opts.learnedRange ? 'learned_range' : null,
+		opts.bm25 ? 'bm25' : null
+	].filter((flag): flag is string => flag !== null);
+	if (kindFlags.length > 1) {
+		throw new Error(`index declares conflicting kinds: ${kindFlags.join(', ')}`);
+	}
+	for (const bm25Opt of ['bm25K1', 'bm25B', 'bm25Lowercase', 'bm25Stopwords', 'bm25Stemming'] as const) {
+		if (opts[bm25Opt] !== undefined && !opts.bm25) {
+			throw new Error(`${bm25Opt} requires bm25: true`);
+		}
+	}
 	return {
 		name: opts.name ?? `idx_${columns.join('_')}`,
 		columns,
@@ -366,7 +389,9 @@ export function index(columns: string[], opts: IndexOptions = {}): IndexSpec {
 						? 'minhash'
 						: opts.learnedRange
 							? 'learned_range'
-							: 'bitmap',
+							: opts.bm25
+								? 'bm25'
+								: 'bitmap',
 		annQuantization: opts.ann ? (opts.annQuantization ?? 'binary_sign') : undefined,
 		annAlgorithm: opts.ann ? opts.annAlgorithm : undefined,
 		predicate: opts.predicate,
@@ -387,7 +412,12 @@ export function index(columns: string[], opts: IndexOptions = {}): IndexSpec {
 		annPqBits: opts.annPqBits,
 		minhashPermutations: opts.minhashPermutations,
 		minhashBands: opts.minhashBands,
-		learnedRangeEpsilon: opts.learnedRangeEpsilon
+		learnedRangeEpsilon: opts.learnedRangeEpsilon,
+		bm25K1: opts.bm25K1,
+		bm25B: opts.bm25B,
+		bm25Lowercase: opts.bm25Lowercase,
+		bm25Stopwords: opts.bm25Stopwords,
+		bm25Stemming: opts.bm25Stemming
 	};
 }
 

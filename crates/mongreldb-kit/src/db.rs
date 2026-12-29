@@ -404,7 +404,7 @@ fn is_lock_contention(err: &mongreldb_core::MongrelError) -> bool {
 /// and transaction creation.
 pub struct Database {
     pub(crate) inner: Arc<CoreDatabase>,
-    pub(crate) schema: KitSchema,
+    pub(crate) schema: parking_lot::RwLock<KitSchema>,
     pub(crate) root: PathBuf,
     /// Application-registered named default providers (`DefaultKind::CustomName`).
     pub(crate) default_providers: HashMap<String, DefaultProvider>,
@@ -426,14 +426,16 @@ impl Database {
         // Ensure reserved tables exist for databases created by older versions.
         ensure_internal_tables(&inner)?;
         reap_rotated_wal_segments(&inner);
-        Ok(Self {
+        let db = Self {
             inner,
-            schema,
+            schema: parking_lot::RwLock::new(schema),
             root: path.to_path_buf(),
             default_providers: HashMap::new(),
             session: parking_lot::RwLock::new(None),
             sequence_lock: parking_lot::Mutex::new(()),
-        })
+        };
+        db.reconcile_schema_indexes()?;
+        Ok(db)
     }
 
     /// Open an existing kit database with kit-level [`OpenOptions`]. Use this
@@ -450,14 +452,16 @@ impl Database {
         let schema = load_schema(path)?;
         ensure_internal_tables(&inner)?;
         reap_rotated_wal_segments(&inner);
-        Ok(Self {
+        let db = Self {
             inner,
-            schema,
+            schema: parking_lot::RwLock::new(schema),
             root: path.to_path_buf(),
             default_providers: HashMap::new(),
             session: parking_lot::RwLock::new(None),
             sequence_lock: parking_lot::Mutex::new(()),
-        })
+        };
+        db.reconcile_schema_indexes()?;
+        Ok(db)
     }
 
     /// Open an existing page-encrypted kit database with its passphrase.
@@ -466,14 +470,16 @@ impl Database {
         let schema = load_schema(path)?;
         ensure_internal_tables(&inner)?;
         reap_rotated_wal_segments(&inner);
-        Ok(Self {
+        let db = Self {
             inner,
-            schema,
+            schema: parking_lot::RwLock::new(schema),
             root: path.to_path_buf(),
             default_providers: HashMap::new(),
             session: parking_lot::RwLock::new(None),
             sequence_lock: parking_lot::Mutex::new(()),
-        })
+        };
+        db.reconcile_schema_indexes()?;
+        Ok(db)
     }
 
     /// Open an existing page-encrypted kit database with its passphrase and
@@ -490,14 +496,16 @@ impl Database {
         let schema = load_schema(path)?;
         ensure_internal_tables(&inner)?;
         reap_rotated_wal_segments(&inner);
-        Ok(Self {
+        let db = Self {
             inner,
-            schema,
+            schema: parking_lot::RwLock::new(schema),
             root: path.to_path_buf(),
             default_providers: HashMap::new(),
             session: parking_lot::RwLock::new(None),
             sequence_lock: parking_lot::Mutex::new(()),
-        })
+        };
+        db.reconcile_schema_indexes()?;
+        Ok(db)
     }
 
     /// Create a fresh page-encrypted kit database (AES-256-GCM; the passphrase
@@ -511,14 +519,16 @@ impl Database {
         for table in &schema.tables {
             create_core_table(&inner, &table.name, to_core_schema(table)?)?;
         }
-        Ok(Self {
+        let db = Self {
             inner,
-            schema,
+            schema: parking_lot::RwLock::new(schema),
             root: path.to_path_buf(),
             default_providers: HashMap::new(),
             session: parking_lot::RwLock::new(None),
             sequence_lock: parking_lot::Mutex::new(()),
-        })
+        };
+        db.reconcile_schema_indexes()?;
+        Ok(db)
     }
 
     /// Create a fresh kit database with the given schema.
@@ -539,14 +549,16 @@ impl Database {
             create_core_table(&inner, &table.name, to_core_schema(table)?)?;
         }
 
-        Ok(Self {
+        let db = Self {
             inner,
-            schema,
+            schema: parking_lot::RwLock::new(schema),
             root: path.to_path_buf(),
             default_providers: HashMap::new(),
             session: parking_lot::RwLock::new(None),
             sequence_lock: parking_lot::Mutex::new(()),
-        })
+        };
+        db.reconcile_schema_indexes()?;
+        Ok(db)
     }
 
     /// Open an existing kit database that has `require_auth = true`,
@@ -565,14 +577,16 @@ impl Database {
         let schema = load_schema(path)?;
         ensure_internal_tables(&inner)?;
         reap_rotated_wal_segments(&inner);
-        Ok(Self {
+        let db = Self {
             inner,
-            schema,
+            schema: parking_lot::RwLock::new(schema),
             root: path.to_path_buf(),
             default_providers: HashMap::new(),
             session: parking_lot::RwLock::new(None),
             sequence_lock: parking_lot::Mutex::new(()),
-        })
+        };
+        db.reconcile_schema_indexes()?;
+        Ok(db)
     }
 
     /// Open a credentialed kit database with kit-level [`OpenOptions`]. Use
@@ -590,14 +604,16 @@ impl Database {
         let schema = load_schema(path)?;
         ensure_internal_tables(&inner)?;
         reap_rotated_wal_segments(&inner);
-        Ok(Self {
+        let db = Self {
             inner,
-            schema,
+            schema: parking_lot::RwLock::new(schema),
             root: path.to_path_buf(),
             default_providers: HashMap::new(),
             session: parking_lot::RwLock::new(None),
             sequence_lock: parking_lot::Mutex::new(()),
-        })
+        };
+        db.reconcile_schema_indexes()?;
+        Ok(db)
     }
 
     /// Create a fresh kit database with `require_auth = true`, a single admin
@@ -622,14 +638,16 @@ impl Database {
         for table in &schema.tables {
             create_core_table(&inner, &table.name, to_core_schema(table)?)?;
         }
-        Ok(Self {
+        let db = Self {
             inner,
-            schema,
+            schema: parking_lot::RwLock::new(schema),
             root: path.to_path_buf(),
             default_providers: HashMap::new(),
             session: parking_lot::RwLock::new(None),
             sequence_lock: parking_lot::Mutex::new(()),
-        })
+        };
+        db.reconcile_schema_indexes()?;
+        Ok(db)
     }
 
     /// Open an existing page-encrypted kit database that has `require_auth =
@@ -646,14 +664,16 @@ impl Database {
         let schema = load_schema(path)?;
         ensure_internal_tables(&inner)?;
         reap_rotated_wal_segments(&inner);
-        Ok(Self {
+        let db = Self {
             inner,
-            schema,
+            schema: parking_lot::RwLock::new(schema),
             root: path.to_path_buf(),
             default_providers: HashMap::new(),
             session: parking_lot::RwLock::new(None),
             sequence_lock: parking_lot::Mutex::new(()),
-        })
+        };
+        db.reconcile_schema_indexes()?;
+        Ok(db)
     }
 
     /// Open an encrypted + credentialed kit database with kit-level
@@ -672,14 +692,16 @@ impl Database {
         let schema = load_schema(path)?;
         ensure_internal_tables(&inner)?;
         reap_rotated_wal_segments(&inner);
-        Ok(Self {
+        let db = Self {
             inner,
-            schema,
+            schema: parking_lot::RwLock::new(schema),
             root: path.to_path_buf(),
             default_providers: HashMap::new(),
             session: parking_lot::RwLock::new(None),
             sequence_lock: parking_lot::Mutex::new(()),
-        })
+        };
+        db.reconcile_schema_indexes()?;
+        Ok(db)
     }
 
     /// Create a fresh page-encrypted kit database with `require_auth = true`
@@ -704,14 +726,16 @@ impl Database {
         for table in &schema.tables {
             create_core_table(&inner, &table.name, to_core_schema(table)?)?;
         }
-        Ok(Self {
+        let db = Self {
             inner,
-            schema,
+            schema: parking_lot::RwLock::new(schema),
             root: path.to_path_buf(),
             default_providers: HashMap::new(),
             session: parking_lot::RwLock::new(None),
             sequence_lock: parking_lot::Mutex::new(()),
-        })
+        };
+        db.reconcile_schema_indexes()?;
+        Ok(db)
     }
 
     /// Convert a credentialless kit database to a credentialed one in place.
@@ -808,10 +832,9 @@ impl Database {
     /// multi-column declarations therefore are not accepted by this API.
     pub fn start_create_index(&self, table: &str, index: &KitIndex) -> Result<u64> {
         let table_schema = self
-            .schema
-            .table(table)
+            .kit_table(table)
             .ok_or_else(|| KitError::Validation(format!("table {table:?} not found")))?;
-        let definition = one_core_index(table_schema, index)?;
+        let definition = one_core_index(&table_schema, index)?;
         self.inner
             .start_create_index(table, definition)
             .map_err(KitError::from)
@@ -828,8 +851,7 @@ impl Database {
         replacement: &KitIndex,
     ) -> Result<u64> {
         let table_schema = self
-            .schema
-            .table(table)
+            .kit_table(table)
             .ok_or_else(|| KitError::Validation(format!("table {table:?} not found")))?;
         let old = table_schema
             .indexes
@@ -840,10 +862,10 @@ impl Database {
                     "index {expected_old_name:?} not found on table {table:?}"
                 ))
             })?;
-        let old_definition = one_core_index(table_schema, old)?;
-        let definition = one_core_index(table_schema, replacement)?;
+        let old_physical = self.resolve_physical_index_name(table, &table_schema, old)?;
+        let definition = one_core_index(&table_schema, replacement)?;
         self.inner
-            .start_replace_index(table, &old_definition.name, definition)
+            .start_replace_index(table, &old_physical, definition)
             .map_err(KitError::from)
     }
 
@@ -875,6 +897,9 @@ impl Database {
                 "job {job_id} is not an index build"
             )));
         }
+        if record.state == mongreldb_core::JobState::Succeeded {
+            self.reconcile_schema_indexes()?;
+        }
         Ok(record)
     }
 
@@ -884,16 +909,22 @@ impl Database {
         job_id: u64,
         timeout: std::time::Duration,
     ) -> Result<mongreldb_core::JobRecord> {
-        self.inner
+        let record = self
+            .inner
             .job_registry()
             .wait_terminal(job_id, timeout)
             .map_err(mongreldb_core::MongrelError::from)
-            .map_err(KitError::from)
+            .map_err(KitError::from)?;
+        if record.state == mongreldb_core::JobState::Succeeded {
+            self.reconcile_schema_indexes()?;
+        }
+        Ok(record)
     }
 
     /// Application table names, excluding the reserved `__kit_*` tables.
     pub fn table_names(&self) -> Vec<String> {
         self.schema
+            .read()
             .tables
             .iter()
             .map(|t| t.name.clone())
@@ -1052,13 +1083,17 @@ impl Database {
     }
 
     /// Look up a table definition by name.
-    pub fn table(&self, name: &str) -> Option<&KitTable> {
-        self.schema.table(name)
+    pub fn table(&self, name: &str) -> Option<KitTable> {
+        self.kit_table(name)
     }
 
     /// Return the currently loaded schema.
-    pub fn schema(&self) -> &KitSchema {
-        &self.schema
+    pub fn schema(&self) -> KitSchema {
+        self.schema.read().clone()
+    }
+
+    fn kit_table(&self, name: &str) -> Option<KitTable> {
+        self.schema.read().table(name).cloned()
     }
 
     /// Begin a new kit transaction.
@@ -1069,7 +1104,7 @@ impl Database {
 
     /// Replace the in-memory schema, usually after a migration.
     pub fn set_schema(&mut self, schema: KitSchema) {
-        self.schema = schema;
+        *self.schema.write() = schema;
     }
 
     /// Verify that the sidecar schema file and all reserved `__kit_*` tables
@@ -1146,10 +1181,7 @@ impl Database {
     /// [`crate::tsv`] for the escaping rules.
     pub fn export_tsv(&self, table: &str) -> Result<String> {
         let t = self
-            .schema
-            .tables
-            .iter()
-            .find(|t| t.name == table)
+            .kit_table(table)
             .ok_or_else(|| KitError::Validation(format!("unknown table '{table}'")))?
             .clone();
         let tx = self.begin()?;
@@ -1162,10 +1194,7 @@ impl Database {
     /// insert. Returns the number of rows inserted.
     pub fn import_tsv(&self, table: &str, text: &str) -> Result<usize> {
         let t = self
-            .schema
-            .tables
-            .iter()
-            .find(|t| t.name == table)
+            .kit_table(table)
             .ok_or_else(|| KitError::Validation(format!("unknown table '{table}'")))?
             .clone();
         let rows = crate::tsv::tsv_to_rows(&t, text)?;
@@ -1187,12 +1216,9 @@ impl Database {
         predicate: &mongreldb_kit_core::query::Expr,
     ) -> Result<ExplainPlan> {
         let t = self
-            .schema
-            .tables
-            .iter()
-            .find(|t| t.name == table)
+            .kit_table(table)
             .ok_or_else(|| KitError::Validation(format!("unknown table '{table}'")))?;
-        Ok(match crate::pushdown::translate_predicate(t, predicate) {
+        Ok(match crate::pushdown::translate_predicate(&t, predicate) {
             Some(p) => ExplainPlan {
                 index_accelerated: p.can_push(),
                 exact: p.fully_translated,
@@ -1213,10 +1239,7 @@ impl Database {
     /// at that epoch.
     pub fn rows_at_epoch(&self, table: &str, epoch: u64) -> Result<Vec<crate::schema::Row>> {
         let t = self
-            .schema
-            .tables
-            .iter()
-            .find(|t| t.name == table)
+            .kit_table(table)
             .ok_or_else(|| KitError::Validation(format!("unknown table '{table}'")))?;
         let current = self.snapshot_epoch();
         if epoch > current {
@@ -1227,7 +1250,7 @@ impl Database {
         let snap = Snapshot::at(mongreldb_core::epoch::Epoch(epoch));
         let rows = self.visible_core_rows_at(table, snap)?;
         rows.iter()
-            .map(|r| crate::schema::core_row_to_json(r, t))
+            .map(|r| crate::schema::core_row_to_json(r, &t))
             .collect()
     }
 
@@ -1244,10 +1267,7 @@ impl Database {
         z: f64,
     ) -> Result<Option<ApproxAggregate>> {
         let t = self
-            .schema
-            .tables
-            .iter()
-            .find(|t| t.name == table)
+            .kit_table(table)
             .ok_or_else(|| KitError::Validation(format!("unknown table '{table}'")))?;
         if matches!(agg, ApproxAggKind::Sum | ApproxAggKind::Avg) && column.is_none() {
             return Err(KitError::Validation(
@@ -1294,10 +1314,7 @@ impl Database {
         F: FnMut(&[serde_json::Map<String, Value>]) -> Result<()>,
     {
         let kit_t = self
-            .schema
-            .tables
-            .iter()
-            .find(|t| t.name == table)
+            .kit_table(table)
             .ok_or_else(|| KitError::Validation(format!("unknown table '{table}'")))?;
         let batch_size = batch_size.max(1);
         // Keep the pin guard alive for the whole scan so GC can't reclaim the
@@ -1350,7 +1367,7 @@ impl Database {
                 let rows = self.visible_core_rows_at(table, snapshot)?;
                 let maps: Vec<serde_json::Map<String, Value>> = rows
                     .iter()
-                    .map(|r| crate::schema::core_row_to_json(r, kit_t).map(|row| row.values))
+                    .map(|r| crate::schema::core_row_to_json(r, &kit_t).map(|row| row.values))
                     .collect::<Result<Vec<_>>>()?;
                 for chunk in maps.chunks(batch_size) {
                     f(chunk)?;
@@ -1376,10 +1393,7 @@ impl Database {
         k: usize,
     ) -> Result<Vec<SimilarRow>> {
         let t = self
-            .schema
-            .tables
-            .iter()
-            .find(|t| t.name == table)
+            .kit_table(table)
             .ok_or_else(|| KitError::Validation(format!("unknown table '{table}'")))?;
         let col = t.columns.iter().find(|c| c.name == column).ok_or_else(|| {
             KitError::Validation(format!("unknown column '{column}' on table '{table}'"))
@@ -1406,7 +1420,7 @@ impl Database {
             let core_rows = self.query_core_rows_at(table, &[cond], snapshot)?;
             core_rows
                 .iter()
-                .map(|r| crate::schema::core_row_to_json(r, t))
+                .map(|r| crate::schema::core_row_to_json(r, &t))
                 .collect::<Result<Vec<_>>>()?
         } else {
             let tx = self.begin()?;
@@ -1470,10 +1484,7 @@ impl Database {
         filter: Option<&mongreldb_kit_core::query::Expr>,
     ) -> Result<IncrementalAggregate> {
         let t = self
-            .schema
-            .tables
-            .iter()
-            .find(|t| t.name == table)
+            .kit_table(table)
             .ok_or_else(|| KitError::Validation(format!("unknown table '{table}'")))?;
         if !matches!(agg, IncrementalAggKind::Count) && column.is_none() {
             return Err(KitError::Validation(
@@ -1492,7 +1503,7 @@ impl Database {
         };
         let conditions = match filter {
             Some(expr) => {
-                let plan = crate::pushdown::translate_predicate(t, expr).ok_or_else(|| {
+                let plan = crate::pushdown::translate_predicate(&t, expr).ok_or_else(|| {
                     KitError::Validation(
                         "filter is not index-translatable for an incremental aggregate".into(),
                     )
@@ -1583,21 +1594,24 @@ impl Database {
         self.inner.rename_table(from, to).map_err(KitError::from)?;
         // Keep the kit schema catalog in sync: rename the table (updating the
         // by_name index), retarget any FKs that pointed at it, then persist.
-        if !self.schema.rename_table(from, to) {
-            // The engine renamed it but the kit schema didn't have it / had a
-            // clash — surface the divergence rather than silently desyncing.
-            return Err(KitError::Integrity(format!(
-                "rename_table: kit schema has no table '{from}' (or '{to}' already exists)"
-            )));
-        }
-        for table in &mut self.schema.tables {
-            for fk in &mut table.foreign_keys {
-                if fk.references_table == from {
-                    fk.references_table = to.to_string();
+        {
+            let mut schema = self.schema.write();
+            if !schema.rename_table(from, to) {
+                // The engine renamed it but the kit schema didn't have it / had a
+                // clash — surface the divergence rather than silently desyncing.
+                return Err(KitError::Integrity(format!(
+                    "rename_table: kit schema has no table '{from}' (or '{to}' already exists)"
+                )));
+            }
+            for table in &mut schema.tables {
+                for fk in &mut table.foreign_keys {
+                    if fk.references_table == from {
+                        fk.references_table = to.to_string();
+                    }
                 }
             }
+            store_schema(&self.root, &schema)?;
         }
-        store_schema(&self.root, &self.schema)?;
         Ok(())
     }
 
@@ -2199,6 +2213,168 @@ impl Database {
         let guard = handle.lock();
         let snapshot = guard.snapshot();
         Ok(guard.get(mongreldb_core::RowId(row_id), snapshot))
+    }
+}
+
+fn logical_index_name(physical: &str, column: &str) -> String {
+    let suffix = format!("_{column}");
+    physical
+        .strip_suffix(&suffix)
+        .filter(|logical| !logical.is_empty())
+        .unwrap_or(physical)
+        .to_string()
+}
+
+fn kit_index_from_core(idx: &mongreldb_core::schema::IndexDef, column_name: String) -> KitIndex {
+    let kind = match idx.kind {
+        mongreldb_core::schema::IndexKind::Bitmap => KitIndexKind::Bitmap,
+        mongreldb_core::schema::IndexKind::FmIndex => KitIndexKind::Fm,
+        mongreldb_core::schema::IndexKind::Ann => KitIndexKind::Ann,
+        mongreldb_core::schema::IndexKind::LearnedRange => KitIndexKind::LearnedRange,
+        mongreldb_core::schema::IndexKind::MinHash => KitIndexKind::MinHash,
+        mongreldb_core::schema::IndexKind::Sparse => KitIndexKind::Sparse,
+        mongreldb_core::schema::IndexKind::Bm25 => KitIndexKind::Bm25,
+    };
+    let mut kit = KitIndex {
+        name: logical_index_name(&idx.name, &column_name),
+        columns: vec![column_name],
+        unique: false,
+        kind,
+        predicate: idx.predicate.clone(),
+        ..Default::default()
+    };
+    if let Some(ann) = &idx.options.ann {
+        kit.ann_quantization = match ann.quantization {
+            mongreldb_core::schema::AnnQuantization::BinarySign => {
+                mongreldb_kit_core::schema::AnnQuantization::BinarySign
+            }
+            mongreldb_core::schema::AnnQuantization::Dense => {
+                mongreldb_kit_core::schema::AnnQuantization::Dense
+            }
+            mongreldb_core::schema::AnnQuantization::Product {
+                num_subvectors,
+                bits,
+            } => mongreldb_kit_core::schema::AnnQuantization::Product {
+                num_subvectors,
+                bits,
+            },
+        };
+        kit.ann_algorithm = match ann.algorithm {
+            mongreldb_core::schema::AnnAlgorithm::Hnsw => {
+                mongreldb_kit_core::schema::AnnAlgorithm::Hnsw
+            }
+            mongreldb_core::schema::AnnAlgorithm::DiskAnn => {
+                mongreldb_kit_core::schema::AnnAlgorithm::DiskAnn
+            }
+            mongreldb_core::schema::AnnAlgorithm::Ivf => {
+                mongreldb_kit_core::schema::AnnAlgorithm::Ivf
+            }
+        };
+        kit.ann_m = Some(ann.m);
+        kit.ann_ef_construction = Some(ann.ef_construction);
+        kit.ann_ef_search = Some(ann.ef_search);
+        if let Some(diskann) = &ann.diskann {
+            kit.ann_diskann_r = Some(diskann.r);
+            kit.ann_diskann_l = Some(diskann.l);
+            kit.ann_diskann_beam_width = Some(diskann.beam_width);
+            kit.ann_diskann_alpha = Some(diskann.alpha);
+        }
+        if let Some(ivf) = &ann.ivf {
+            kit.ann_ivf_nlist = Some(ivf.nlist);
+            kit.ann_ivf_nprobe = Some(ivf.nprobe);
+            kit.ann_ivf_training_samples = Some(ivf.training_samples);
+        }
+        if let Some(product) = &ann.product {
+            kit.ann_pq_training_samples = Some(product.training_samples);
+            kit.ann_pq_seed = Some(product.seed);
+            kit.ann_pq_rerank_factor = Some(product.rerank_factor);
+        }
+    }
+    if let Some(minhash) = &idx.options.minhash {
+        kit.minhash_permutations = Some(minhash.permutations);
+        kit.minhash_bands = Some(minhash.bands);
+    }
+    if let Some(learned) = &idx.options.learned_range {
+        kit.learned_range_epsilon = Some(learned.epsilon);
+    }
+    if let Some(bm25) = &idx.options.bm25 {
+        kit.bm25_k1 = Some(bm25.k1);
+        kit.bm25_b = Some(bm25.b);
+        kit.bm25_lowercase = Some(bm25.analyzer.lowercase);
+        kit.bm25_stopwords = Some(bm25.analyzer.stopwords);
+        kit.bm25_stemming = Some(bm25.analyzer.stemming);
+    }
+    kit
+}
+
+impl Database {
+    fn resolve_physical_index_name(
+        &self,
+        table: &str,
+        table_schema: &KitTable,
+        index: &KitIndex,
+    ) -> Result<String> {
+        let column = index.columns.first().ok_or_else(|| {
+            KitError::Validation(format!("index {:?} has no columns", index.name))
+        })?;
+        let logical_physical = format!("{}_{}", index.name, column);
+        let handle = self.inner.table(table).map_err(KitError::from)?;
+        let names: Vec<String> = handle
+            .lock()
+            .schema()
+            .indexes
+            .iter()
+            .map(|idx| idx.name.clone())
+            .collect();
+        if names.iter().any(|name| name == &logical_physical) {
+            return Ok(logical_physical);
+        }
+        if names.iter().any(|name| name == &index.name) {
+            return Ok(index.name.clone());
+        }
+        let _ = table_schema;
+        Ok(logical_physical)
+    }
+
+    fn reconcile_schema_indexes(&self) -> Result<()> {
+        let mut schema = self.schema.write();
+        let mut changed = false;
+        for table in &mut schema.tables {
+            if table.name.starts_with("__kit_") {
+                continue;
+            }
+            let Ok(handle) = self.inner.table(&table.name) else {
+                continue;
+            };
+            let core_schema = handle.lock().schema().clone();
+            for idx in &core_schema.indexes {
+                let Some(column) = core_schema
+                    .columns
+                    .iter()
+                    .find(|column| column.id == idx.column_id)
+                else {
+                    continue;
+                };
+                let recovered = kit_index_from_core(idx, column.name.clone());
+                if let Some(existing) = table
+                    .indexes
+                    .iter_mut()
+                    .find(|index| index.name == recovered.name || index.name == idx.name)
+                {
+                    if existing != &recovered {
+                        *existing = recovered;
+                        changed = true;
+                    }
+                } else {
+                    table.indexes.push(recovered);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            store_schema(&self.root, &schema)?;
+        }
+        Ok(())
     }
 }
 
