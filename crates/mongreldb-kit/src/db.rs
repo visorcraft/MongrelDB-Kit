@@ -21,6 +21,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const SCHEMA_FILE: &str = "kit_schema.json";
+/// Schema of a database whose `create` has not finished yet.
+const CREATING_SCHEMA_FILE: &str = "kit_schema.creating.json";
+/// Locked by the one process that may create the database.
+const CREATING_LOCK_FILE: &str = "kit_schema.creating.lock";
+/// Content of a schema file that was there before the creation started.
+const CREATING_LEFTOVER_FILE: &str = "kit_schema.creating.leftover.json";
 
 /// Knobs for kit-level database opens.
 ///
@@ -433,13 +439,29 @@ pub struct Database {
 }
 
 impl Database {
-    /// Open an existing kit database.
-    pub fn open(path: &Path) -> Result<Self> {
-        let inner = Arc::new(CoreDatabase::open(path)?);
-        let schema = load_schema(path)?;
+    /// Shared tail of every `create*` constructor. The schema file is written
+    /// last: its presence marks the database complete.
+    fn finish_create(path: &Path, inner: Arc<CoreDatabase>, schema: KitSchema) -> Result<Self> {
+        complete_creation(path, &inner, &schema)?;
+        Self::assemble(path, inner, schema)
+    }
+
+    /// Shared tail of every `open*` constructor.
+    fn finish_open(path: &Path, inner: Arc<CoreDatabase>) -> Result<Self> {
+        let schema = match interrupted_creation(path, &inner)? {
+            Some(schema) => {
+                complete_creation(path, &inner, &schema)?;
+                schema
+            }
+            None => load_schema(path)?,
+        };
         // Ensure reserved tables exist for databases created by older versions.
         ensure_internal_tables(&inner)?;
         reap_rotated_wal_segments(&inner);
+        Self::assemble(path, inner, schema)
+    }
+
+    fn assemble(path: &Path, inner: Arc<CoreDatabase>, schema: KitSchema) -> Result<Self> {
         let db = Self {
             inner,
             schema: parking_lot::RwLock::new(schema),
@@ -451,6 +473,12 @@ impl Database {
         };
         db.reconcile_schema_indexes()?;
         Ok(db)
+    }
+
+    /// Open an existing kit database.
+    pub fn open(path: &Path) -> Result<Self> {
+        let inner = Arc::new(CoreDatabase::open(path)?);
+        Self::finish_open(path, inner)
     }
 
     /// Open an existing kit database with kit-level [`OpenOptions`]. Use this
@@ -464,39 +492,13 @@ impl Database {
         let inner = Arc::new(open_core_with_retry(opts.lock_timeout_ms, || {
             CoreDatabase::open(path)
         })?);
-        let schema = load_schema(path)?;
-        ensure_internal_tables(&inner)?;
-        reap_rotated_wal_segments(&inner);
-        let db = Self {
-            inner,
-            schema: parking_lot::RwLock::new(schema),
-            root: path.to_path_buf(),
-            default_providers: HashMap::new(),
-            session: parking_lot::RwLock::new(None),
-            sequence_lock: parking_lot::Mutex::new(()),
-            pending_index_jobs: parking_lot::Mutex::new(HashMap::new()),
-        };
-        db.reconcile_schema_indexes()?;
-        Ok(db)
+        Self::finish_open(path, inner)
     }
 
     /// Open an existing page-encrypted kit database with its passphrase.
     pub fn open_encrypted(path: &Path, passphrase: &str) -> Result<Self> {
         let inner = Arc::new(CoreDatabase::open_encrypted(path, passphrase)?);
-        let schema = load_schema(path)?;
-        ensure_internal_tables(&inner)?;
-        reap_rotated_wal_segments(&inner);
-        let db = Self {
-            inner,
-            schema: parking_lot::RwLock::new(schema),
-            root: path.to_path_buf(),
-            default_providers: HashMap::new(),
-            session: parking_lot::RwLock::new(None),
-            sequence_lock: parking_lot::Mutex::new(()),
-            pending_index_jobs: parking_lot::Mutex::new(HashMap::new()),
-        };
-        db.reconcile_schema_indexes()?;
-        Ok(db)
+        Self::finish_open(path, inner)
     }
 
     /// Open an existing page-encrypted kit database with its passphrase and
@@ -510,75 +512,23 @@ impl Database {
         let inner = Arc::new(open_core_with_retry(opts.lock_timeout_ms, || {
             CoreDatabase::open_encrypted(path, passphrase)
         })?);
-        let schema = load_schema(path)?;
-        ensure_internal_tables(&inner)?;
-        reap_rotated_wal_segments(&inner);
-        let db = Self {
-            inner,
-            schema: parking_lot::RwLock::new(schema),
-            root: path.to_path_buf(),
-            default_providers: HashMap::new(),
-            session: parking_lot::RwLock::new(None),
-            sequence_lock: parking_lot::Mutex::new(()),
-            pending_index_jobs: parking_lot::Mutex::new(HashMap::new()),
-        };
-        db.reconcile_schema_indexes()?;
-        Ok(db)
+        Self::finish_open(path, inner)
     }
 
     /// Create a fresh page-encrypted kit database (AES-256-GCM; the passphrase
     /// derives the key hierarchy). Columns flagged `encrypted` /
     /// `encrypted_indexable` are encrypted at rest.
     pub fn create_encrypted(path: &Path, schema: KitSchema, passphrase: &str) -> Result<Self> {
-        std::fs::create_dir_all(path)?;
+        let _creating = begin_creation(path, &schema)?;
         let inner = Arc::new(CoreDatabase::create_encrypted(path, passphrase)?);
-        ensure_internal_tables(&inner)?;
-        store_schema(path, &schema)?;
-        for table in &schema.tables {
-            create_core_table(&inner, &table.name, to_core_schema(table)?)?;
-        }
-        let db = Self {
-            inner,
-            schema: parking_lot::RwLock::new(schema),
-            root: path.to_path_buf(),
-            default_providers: HashMap::new(),
-            session: parking_lot::RwLock::new(None),
-            sequence_lock: parking_lot::Mutex::new(()),
-            pending_index_jobs: parking_lot::Mutex::new(HashMap::new()),
-        };
-        db.reconcile_schema_indexes()?;
-        Ok(db)
+        Self::finish_create(path, inner, schema)
     }
 
     /// Create a fresh kit database with the given schema.
     pub fn create(path: &Path, schema: KitSchema) -> Result<Self> {
-        std::fs::create_dir_all(path)?;
+        let _creating = begin_creation(path, &schema)?;
         let inner = Arc::new(CoreDatabase::create(path)?);
-
-        // Create the reserved kit tables first so we can record migrations,
-        // reserve unique keys, and touch row guards.
-        ensure_internal_tables(&inner)?;
-
-        // Persist the kit schema to a sidecar file (core tables cannot update
-        // a specific row by id, so a file is the pragmatic stable store).
-        store_schema(path, &schema)?;
-
-        // Create core tables for every user table.
-        for table in &schema.tables {
-            create_core_table(&inner, &table.name, to_core_schema(table)?)?;
-        }
-
-        let db = Self {
-            inner,
-            schema: parking_lot::RwLock::new(schema),
-            root: path.to_path_buf(),
-            default_providers: HashMap::new(),
-            session: parking_lot::RwLock::new(None),
-            sequence_lock: parking_lot::Mutex::new(()),
-            pending_index_jobs: parking_lot::Mutex::new(HashMap::new()),
-        };
-        db.reconcile_schema_indexes()?;
-        Ok(db)
+        Self::finish_create(path, inner, schema)
     }
 
     /// Open an existing kit database that has `require_auth = true`,
@@ -594,20 +544,7 @@ impl Database {
         let inner = Arc::new(CoreDatabase::open_with_credentials(
             path, username, password,
         )?);
-        let schema = load_schema(path)?;
-        ensure_internal_tables(&inner)?;
-        reap_rotated_wal_segments(&inner);
-        let db = Self {
-            inner,
-            schema: parking_lot::RwLock::new(schema),
-            root: path.to_path_buf(),
-            default_providers: HashMap::new(),
-            session: parking_lot::RwLock::new(None),
-            sequence_lock: parking_lot::Mutex::new(()),
-            pending_index_jobs: parking_lot::Mutex::new(HashMap::new()),
-        };
-        db.reconcile_schema_indexes()?;
-        Ok(db)
+        Self::finish_open(path, inner)
     }
 
     /// Open a credentialed kit database with kit-level [`OpenOptions`]. Use
@@ -622,20 +559,7 @@ impl Database {
         let inner = Arc::new(open_core_with_retry(opts.lock_timeout_ms, || {
             CoreDatabase::open_with_credentials(path, username, password)
         })?);
-        let schema = load_schema(path)?;
-        ensure_internal_tables(&inner)?;
-        reap_rotated_wal_segments(&inner);
-        let db = Self {
-            inner,
-            schema: parking_lot::RwLock::new(schema),
-            root: path.to_path_buf(),
-            default_providers: HashMap::new(),
-            session: parking_lot::RwLock::new(None),
-            sequence_lock: parking_lot::Mutex::new(()),
-            pending_index_jobs: parking_lot::Mutex::new(HashMap::new()),
-        };
-        db.reconcile_schema_indexes()?;
-        Ok(db)
+        Self::finish_open(path, inner)
     }
 
     /// Create a fresh kit database with `require_auth = true`, a single admin
@@ -649,28 +573,13 @@ impl Database {
         admin_username: &str,
         admin_password: &str,
     ) -> Result<Self> {
-        std::fs::create_dir_all(path)?;
+        let _creating = begin_creation(path, &schema)?;
         let inner = Arc::new(CoreDatabase::create_with_credentials(
             path,
             admin_username,
             admin_password,
         )?);
-        ensure_internal_tables(&inner)?;
-        store_schema(path, &schema)?;
-        for table in &schema.tables {
-            create_core_table(&inner, &table.name, to_core_schema(table)?)?;
-        }
-        let db = Self {
-            inner,
-            schema: parking_lot::RwLock::new(schema),
-            root: path.to_path_buf(),
-            default_providers: HashMap::new(),
-            session: parking_lot::RwLock::new(None),
-            sequence_lock: parking_lot::Mutex::new(()),
-            pending_index_jobs: parking_lot::Mutex::new(HashMap::new()),
-        };
-        db.reconcile_schema_indexes()?;
-        Ok(db)
+        Self::finish_create(path, inner, schema)
     }
 
     /// Open an existing page-encrypted kit database that has `require_auth =
@@ -684,20 +593,7 @@ impl Database {
         let inner = Arc::new(CoreDatabase::open_encrypted_with_credentials(
             path, passphrase, username, password,
         )?);
-        let schema = load_schema(path)?;
-        ensure_internal_tables(&inner)?;
-        reap_rotated_wal_segments(&inner);
-        let db = Self {
-            inner,
-            schema: parking_lot::RwLock::new(schema),
-            root: path.to_path_buf(),
-            default_providers: HashMap::new(),
-            session: parking_lot::RwLock::new(None),
-            sequence_lock: parking_lot::Mutex::new(()),
-            pending_index_jobs: parking_lot::Mutex::new(HashMap::new()),
-        };
-        db.reconcile_schema_indexes()?;
-        Ok(db)
+        Self::finish_open(path, inner)
     }
 
     /// Open an encrypted + credentialed kit database with kit-level
@@ -713,20 +609,7 @@ impl Database {
         let inner = Arc::new(open_core_with_retry(opts.lock_timeout_ms, || {
             CoreDatabase::open_encrypted_with_credentials(path, passphrase, username, password)
         })?);
-        let schema = load_schema(path)?;
-        ensure_internal_tables(&inner)?;
-        reap_rotated_wal_segments(&inner);
-        let db = Self {
-            inner,
-            schema: parking_lot::RwLock::new(schema),
-            root: path.to_path_buf(),
-            default_providers: HashMap::new(),
-            session: parking_lot::RwLock::new(None),
-            sequence_lock: parking_lot::Mutex::new(()),
-            pending_index_jobs: parking_lot::Mutex::new(HashMap::new()),
-        };
-        db.reconcile_schema_indexes()?;
-        Ok(db)
+        Self::finish_open(path, inner)
     }
 
     /// Create a fresh page-encrypted kit database with `require_auth = true`
@@ -739,29 +622,14 @@ impl Database {
         admin_username: &str,
         admin_password: &str,
     ) -> Result<Self> {
-        std::fs::create_dir_all(path)?;
+        let _creating = begin_creation(path, &schema)?;
         let inner = Arc::new(CoreDatabase::create_encrypted_with_credentials(
             path,
             passphrase,
             admin_username,
             admin_password,
         )?);
-        ensure_internal_tables(&inner)?;
-        store_schema(path, &schema)?;
-        for table in &schema.tables {
-            create_core_table(&inner, &table.name, to_core_schema(table)?)?;
-        }
-        let db = Self {
-            inner,
-            schema: parking_lot::RwLock::new(schema),
-            root: path.to_path_buf(),
-            default_providers: HashMap::new(),
-            session: parking_lot::RwLock::new(None),
-            sequence_lock: parking_lot::Mutex::new(()),
-            pending_index_jobs: parking_lot::Mutex::new(HashMap::new()),
-        };
-        db.reconcile_schema_indexes()?;
-        Ok(db)
+        Self::finish_create(path, inner, schema)
     }
 
     /// Convert a credentialless kit database to a credentialed one in place.
@@ -2793,36 +2661,231 @@ fn reap_rotated_wal_segments(db: &CoreDatabase) {
     let _ = db.gc();
 }
 
+/// Record the schema of a database that is about to be created, so that an
+/// `open` after a crash can finish the job. A directory that already holds a
+/// database is left alone: the engine refuses to create over it.
+///
+/// Hold the returned lock until creation ends. It keeps a concurrent creator
+/// from replacing the recorded schema with its own before the engine lock, which
+/// only exists once the engine has started, settles who creates the database.
+fn begin_creation(path: &Path, schema: &KitSchema) -> Result<Option<std::fs::File>> {
+    let database_exists = || {
+        path.join(mongreldb_core::catalog::CATALOG_FILENAME)
+            .exists()
+    };
+    std::fs::create_dir_all(path)?;
+    if database_exists() {
+        return Ok(None);
+    }
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.join(CREATING_LOCK_FILE))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Err(KitError::DatabaseLocked(format!(
+                "{} is being created by another process or handle",
+                path.display()
+            )))
+        }
+        Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+    }
+    // The previous lock holder may have just finished. It removed the lock file
+    // only after the database existed, so this check also covers a lock taken
+    // on a file that is no longer there. It may also have created the database
+    // or had crashed: its recorded schema is then what `open` recovers from.
+    if database_exists() {
+        if schema_is_published(path)? {
+            remove_creation_files(path);
+        }
+        return Ok(None);
+    }
+    // A schema file without a database is a leftover. Remember its content, so
+    // that it is not mistaken for the one this creation publishes at its end.
+    match read_optional(&path.join(SCHEMA_FILE))? {
+        Some(leftover) => write_file_atomic(path, CREATING_LEFTOVER_FILE, &leftover)?,
+        None => match std::fs::remove_file(path.join(CREATING_LEFTOVER_FILE)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        },
+    }
+    write_schema_file(path, CREATING_SCHEMA_FILE, schema)?;
+    Ok(Some(lock))
+}
+
+/// Create the kit's tables, then publish the schema file. Idempotent.
+fn complete_creation(path: &Path, inner: &CoreDatabase, schema: &KitSchema) -> Result<()> {
+    // Reserved tables first, so migrations, unique keys, and row guards can be
+    // recorded as soon as a user table exists.
+    ensure_internal_tables(inner)?;
+    for table in &schema.tables {
+        create_core_table(inner, &table.name, to_core_schema(table)?)?;
+    }
+    // The schema lives in a sidecar file: core tables cannot update a specific
+    // row by id.
+    store_schema(path, schema)?;
+    remove_creation_files(path);
+    Ok(())
+}
+
+/// Best effort: once the schema file is published, leftovers are ignored.
+fn remove_creation_files(path: &Path) {
+    // The schema goes first: without it the other files mean nothing.
+    if std::fs::remove_file(path.join(CREATING_SCHEMA_FILE))
+        .is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound)
+    {
+        return;
+    }
+    let _ = std::fs::remove_file(path.join(CREATING_LEFTOVER_FILE));
+    let _ = std::fs::remove_file(path.join(CREATING_LOCK_FILE));
+}
+
+/// Whether a creation got as far as publishing the schema file.
+fn schema_is_published(path: &Path) -> Result<bool> {
+    let Some(schema) = read_optional(&path.join(SCHEMA_FILE))? else {
+        return Ok(false);
+    };
+    Ok(!path.join(CREATING_SCHEMA_FILE).exists()
+        || read_optional(&path.join(CREATING_LEFTOVER_FILE))? != Some(schema))
+}
+
+fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The intended schema when `create` crashed before it published the schema
+/// file. `create` makes its tables in a fixed order and stores no rows, so any
+/// other content means the database has another origin: it is not adopted. A
+/// database without tables qualifies only if nothing was ever committed to it.
+fn interrupted_creation(path: &Path, inner: &CoreDatabase) -> Result<Option<KitSchema>> {
+    if schema_is_published(path)? {
+        remove_creation_files(path);
+        return Ok(None);
+    }
+    let Some(schema) = read_schema_file(path, CREATING_SCHEMA_FILE)? else {
+        return Ok(None);
+    };
+    if holds_only_created_tables(inner, &schema)? {
+        return Ok(Some(schema));
+    }
+    // Any schema file here is from before the creation, so it does not describe
+    // this database, unless it is the very schema that was to be published.
+    if let Some(leftover) = read_schema_file(path, SCHEMA_FILE)? {
+        if serde_json::to_value(&leftover)? != serde_json::to_value(&schema)? {
+            return Err(KitError::Migration(format!(
+                "the creation of this database was interrupted, and it was changed since: \
+                 {SCHEMA_FILE} is older than the database"
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `inner` is what `create` leaves behind after any number of tables.
+fn holds_only_created_tables(inner: &CoreDatabase, schema: &KitSchema) -> Result<bool> {
+    let mut intended: Vec<(String, CoreSchema)> = internal_tables_core()
+        .into_iter()
+        .map(|(name, schema)| (name.to_string(), schema))
+        .collect();
+    for table in &schema.tables {
+        intended.push((table.name.clone(), to_core_schema(table)?));
+    }
+    let names = inner.table_names();
+    if names.is_empty() && inner.visible_epoch().0 != 0 {
+        return Ok(false);
+    }
+    if names.len() > intended.len() {
+        return Ok(false);
+    }
+    let mut previous_id = None;
+    for (name, intended) in &intended[..names.len()] {
+        if !names.contains(name) {
+            return Ok(false);
+        }
+        // The engine numbers tables in the order of their creation.
+        let id = Some(inner.table_id(name)?);
+        if id <= previous_id {
+            return Ok(false);
+        }
+        previous_id = id;
+        let table = inner.table(name)?;
+        let table = table.lock();
+        if table.count() != 0 || !same_definition(table.schema(), intended)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Compare two table definitions, except for the id the engine assigns.
+fn same_definition(left: &CoreSchema, right: &CoreSchema) -> Result<bool> {
+    let definition = |schema: &CoreSchema| {
+        let mut schema = schema.clone();
+        schema.schema_id = 0;
+        serde_json::to_value(schema)
+    };
+    Ok(definition(left)? == definition(right)?)
+}
+
+fn read_schema_file(path: &Path, name: &str) -> Result<Option<KitSchema>> {
+    match std::fs::read_to_string(path.join(name)) {
+        Ok(json) => Ok(Some(serde_json::from_str(&json)?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(KitError::Migration(format!(
+            "cannot read schema file: {error}"
+        ))),
+    }
+}
+
 pub(crate) fn load_schema(path: &Path) -> Result<KitSchema> {
-    let file = path.join(SCHEMA_FILE);
-    let json = std::fs::read_to_string(&file)
-        .map_err(|e| KitError::Migration(format!("cannot read schema file: {e}")))?;
-    let schema: KitSchema = serde_json::from_str(&json)?;
-    Ok(schema)
+    read_schema_file(path, SCHEMA_FILE)?.ok_or_else(|| {
+        KitError::Migration(format!("cannot read schema file: {SCHEMA_FILE} is missing"))
+    })
 }
 
 pub(crate) fn store_schema(path: &Path, schema: &KitSchema) -> Result<()> {
+    write_schema_file(path, SCHEMA_FILE, schema)
+}
+
+fn write_schema_file(path: &Path, name: &str, schema: &KitSchema) -> Result<()> {
+    write_file_atomic(path, name, serde_json::to_string_pretty(schema)?.as_bytes())
+}
+
+fn write_file_atomic(path: &Path, name: &str, content: &[u8]) -> Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let file = path.join(SCHEMA_FILE);
-    let json = serde_json::to_string_pretty(schema)?;
+    let file = path.join(name);
     let tmp_name = format!(
-        ".{SCHEMA_FILE}.tmp.{}.{}",
+        ".{name}.tmp.{}.{}",
         std::process::id(),
         TMP_SEQ.fetch_add(1, Ordering::Relaxed)
     );
     let tmp_path = path.join(tmp_name);
     let write_res = (|| -> std::io::Result<()> {
+        // A crashed process with the same id can have left this name behind.
+        if let Err(error) = std::fs::remove_file(&tmp_path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(error);
+            }
+        }
         let mut handle = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp_path)?;
-        handle.write_all(json.as_bytes())?;
+        handle.write_all(content)?;
         handle.sync_all()?;
         drop(handle);
         std::fs::rename(&tmp_path, &file)?;
+        #[cfg(unix)]
+        std::fs::File::open(path)?.sync_all()?;
         Ok(())
     })();
     if let Err(err) = write_res {
